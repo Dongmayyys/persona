@@ -1,4 +1,4 @@
-List by importance (P0 first), relevance and recency. Topics rank by size. Recordings are newest first with minutes, day recap and transcript status. Meetings, events and recordings show local times. Transcript retention: recording_text_days. Minutes and recap retention: minutes_days. Both forever by default. Filter by tag or body state.{{template "shared/mcp_language" .}}
+Ranked by importance, relevance, recency. Retention recording_text_days/minutes_days (forever by default).{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -12,9 +12,17 @@ List by importance (P0 first), relevance and recency. Topics rank by size. Recor
     "tag": {
       "type": "string"
     },
-    "include_untitled": {
+    "include_provenance": {
       "type": "boolean",
-      "description": "Include untitled items. Default false."
+      "default": false
+    },
+    "include_untitled": {
+      "type": "boolean"
+    },
+    "group": {
+      "type": "string",
+      "enum": ["domain"],
+      "description": "Topics only: group by domain, else top-level ancestor; headers show name and count."
     },
     "body_state": {
       "type": "array",
@@ -22,11 +30,11 @@ List by importance (P0 first), relevance and recency. Topics rank by size. Recor
         "type": "string",
         "pattern": "^(complete|pending_sync|truncated|denied_permission|restricted_l4|unsupported_type|no_minutes|not_found|too_large)?$"
       },
-      "description": "Match any listed state for docs, meetings or events. An empty string matches unspecified states."
+      "description": "Docs/meetings/events."
     },
     "limit": {
       "type": "integer",
-      "description": "default 30"
+      "description": "Default 30."
     }
   }
 }

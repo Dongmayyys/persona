@@ -331,14 +331,16 @@ export function aggregateLauncherFleetHealth(input: FleetAggregationInput): Map<
       });
     } else if (existing) {
       const total = k1Total ?? (existing.totalMachines || onlineIds.size);
+      const mergedFailing = existing.failingMachines || k1Failing;
+      const failing = marksAllBlocked && k1Blocked === undefined ? Math.min(mergedFailing, total) : mergedFailing;
       const blocked = marksAllBlocked
-        ? (k1Blocked ?? total)
+        ? (k1Blocked ?? total - failing)
         : (k1Blocked ?? existing.blockedMachines);
       summaries.set(launcher, {
         ...existing,
         totalMachines: total,
         blockedMachines: blocked,
-        failingMachines: existing.failingMachines || k1Failing,
+        failingMachines: failing,
         healthyMachines: marksAllBlocked ? 0 : k1Healthy,
         dominantKind: existing.dominantKind || k1Kind || "other",
         sampleError: existing.sampleError || k1Error,
@@ -346,12 +348,13 @@ export function aggregateLauncherFleetHealth(input: FleetAggregationInput): Map<
       });
     } else {
       const total = k1Total ?? k1Blocked ?? onlineIds.size;
-      const blocked = k1Blocked ?? total;
+      const failing = k1Blocked === undefined ? Math.min(k1Failing, total) : k1Failing;
+      const blocked = k1Blocked ?? total - failing;
       summaries.set(launcher, {
         launcher,
         totalMachines: total,
         blockedMachines: blocked,
-        failingMachines: k1Failing,
+        failingMachines: failing,
         healthyMachines: k1Healthy,
         dominantKind: k1Kind || "other",
         sampleError: k1Error,
@@ -363,10 +366,15 @@ export function aggregateLauncherFleetHealth(input: FleetAggregationInput): Map<
   return summaries;
 }
 
-/** True when a launcher is blocked across all observed online computers (or marked blocked by K1 with zero healthy computers). */
+/** Number of online computers where the launcher is blocked, failing, or repairing. */
+export function launcherUnavailableMachines(summary: Pick<LauncherFleetSummary, "blockedMachines" | "failingMachines"> | undefined): number {
+  return (summary?.blockedMachines ?? 0) + (summary?.failingMachines ?? 0);
+}
+
+/** True when a launcher is unavailable across all observed online computers (or marked blocked by K1 with zero healthy computers). */
 export function isLauncherAllBlocked(summary: LauncherFleetSummary | undefined): boolean {
   if (!summary) return false;
-  if (summary.totalMachines > 0 && summary.blockedMachines >= summary.totalMachines && summary.healthyMachines === 0) {
+  if (summary.totalMachines > 0 && launcherUnavailableMachines(summary) >= summary.totalMachines && summary.healthyMachines === 0) {
     return true;
   }
   return Boolean(summary.k1Blocked && summary.healthyMachines === 0);
@@ -389,7 +397,7 @@ export function evaluateDefaultLauncherHealth(opts: {
     || (opts.k1?.default_agent_launcher_healthy === false && !hasVerifiedHealthy);
   const state: DefaultLauncherHealthState = allBlocked
     ? "all_blocked"
-    : (summary && summary.blockedMachines > 0)
+    : (summary && launcherUnavailableMachines(summary) > 0)
       ? "partial_blocked"
       : "healthy";
 
@@ -430,8 +438,7 @@ export function evaluateDefaultLauncherHealth(opts: {
       .filter((s) => s.healthyMachines > 0 && isEligible(s.launcher))
       .sort((a, b) =>
         b.healthyMachines - a.healthyMachines
-        || a.blockedMachines - b.blockedMachines
-        || a.failingMachines - b.failingMachines
+        || launcherUnavailableMachines(a) - launcherUnavailableMachines(b)
         || b.totalMachines - a.totalMachines
         || a.launcher.localeCompare(b.launcher),
       );
