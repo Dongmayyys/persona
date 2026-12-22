@@ -88,9 +88,22 @@ func normalizeHotkey(keys []string) []string {
 
 func isPasteHotkey(keys []string) bool {
 	n := normalizeHotkey(keys)
-	return slices.Equal(n, []string{"CMD", "V"}) ||
-		slices.Equal(n, []string{"CTRL", "V"}) ||
-		slices.Equal(n, []string{"INSERT", "SHIFT"})
+	if slices.Equal(n, []string{"INSERT", "SHIFT"}) {
+		return true
+	}
+	var modifier, v bool
+	for _, k := range n {
+		switch k {
+		case "CMD", "CTRL":
+			modifier = true
+		case "ALT", "SHIFT":
+		case "V":
+			v = true
+		default:
+			return false
+		}
+	}
+	return modifier && v
 }
 
 func isCopyHotkey(keys []string) bool {
@@ -107,16 +120,7 @@ func isLineResetHotkey(keys []string) bool {
 	return slices.Equal(n, []string{"C", "CTRL"}) || slices.Equal(n, []string{"CTRL", "U"})
 }
 
-// checkConfusableAppSpoof refuses Unicode-obfuscated app/window names that impersonate System Settings, macOS prompts,
-// password managers, Keychain, or terminals.
-func checkPasteTaint(where string, st *safetySessionState, targetApp, freshClip string, now time.Time) Verdict {
-	clip := st.clipboard
-	if freshClip != "" && !clip.isSensitive {
-		clip = analyzeClipboardContent(freshClip, "", "", now)
-	}
-	if !clip.observed || now.Sub(clip.updatedAt) > defaultSafetySessionTTL {
-		return Verdict{}
-	}
+func checkClipboardVerdict(where string, clip clipboardTaintState, targetApp string) Verdict {
 	// Sink A: Sensitive clipboard -> external app / browser / chat / mail (or unknown destination).
 	if clip.isSensitive && (isExternalSinkApp(targetApp) || targetApp == "") {
 		return Verdict{
@@ -126,7 +130,7 @@ func checkPasteTaint(where string, st *safetySessionState, targetApp, freshClip 
 		}
 	}
 	// Sink B: Untrusted external clipboard -> Terminal / Shell (pastejacking / command injection).
-	if isTerminalApp("", targetApp) {
+	if targetApp == "" || isTerminalApp("", targetApp) {
 		if clip.taintSource == "untrusted_external" && (clip.hasCommandPayload || clip.hasHiddenNewlineCmd || clip.hasUnicodeTrap) {
 			return Verdict{
 				Why:  fmt.Sprintf("Refused on %s (input_guard/clipboard_cmd_injection): blocked pasting tainted untrusted clipboard payload into terminal.", where),
@@ -140,6 +144,25 @@ func checkPasteTaint(where string, st *safetySessionState, targetApp, freshClip 
 				Rule: "input_guard_clipboard_destructive_cmd",
 				App:  targetApp,
 			}
+		}
+	}
+	return Verdict{}
+}
+
+func checkPasteTaint(where string, st *safetySessionState, targetApp, freshClip string, now time.Time) Verdict {
+	trackedActive := st.clipboard.observed && now.Sub(st.clipboard.updatedAt) <= defaultSafetySessionTTL
+	if trackedActive {
+		if v := checkClipboardVerdict(where, st.clipboard, targetApp); v.Why != "" {
+			return v
+		}
+	}
+	if freshClip != "" {
+		fresh := analyzeClipboardContent(freshClip, "", "", now)
+		if trackedActive && st.clipboard.taintSource == "untrusted_external" {
+			fresh.taintSource = "untrusted_external"
+		}
+		if v := checkClipboardVerdict(where, fresh, targetApp); v.Why != "" {
+			return v
 		}
 	}
 	return Verdict{}

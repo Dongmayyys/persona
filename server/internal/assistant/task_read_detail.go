@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -44,7 +45,7 @@ type taskDetailRow struct {
 	StartError      string                           `json:"start_error,omitempty"`
 	StartFailure    *startfailure.Failure            `json:"start_failure,omitempty"`
 	RetryWith       []string                         `json:"retry_with,omitempty"`
-	Quiet           bool                             `json:"quiet"`
+	Quiet           bool                             `json:"quiet"` // always present: strict detail decoders require the key, even when false
 	Agents          []TodoAgent                      `json:"agents"`
 	Images          []TodoImage                      `json:"images,omitempty"`
 	Brief           *TaskBrief                       `json:"brief,omitempty"`
@@ -190,14 +191,13 @@ func (s *Service) readTaskGates(ctx context.Context, id string) ([]assistantwire
 	if err != nil {
 		return nil, err
 	}
-	gates := make([]assistantwire.TaskGateRecord, 0, len(rows))
+	records := make([]assistantwire.TaskGateRecord, 0, len(rows))
 	for _, row := range rows {
-		gates = append(gates, taskGateRecord(row))
+		records = append(records, gates.Record(row))
 	}
-	edge := func(i int) (string, string, string, string) {
+	return taskview.NameGateTargets(records, s.resolveBlockerTodos(ctx, taskview.TodoDoneTargets(len(rows), func(i int) (string, string, string, string) {
 		return rows[i].TodoID, rows[i].Kind, rows[i].TargetRef, rows[i].State
-	}
-	return taskview.NameGateTargets(gates, s.resolveBlockerTodos(ctx, taskview.TodoDoneTargets(len(rows), edge))), nil
+	}))), nil
 }
 
 // readTaskBlocks is the open tasks waiting for task id to be done, for its page's Blocks (#26743).
@@ -214,16 +214,4 @@ func (s *Service) readTaskBlocks(ctx context.Context, id string) []assistantwire
 		t, ok := s.todoNow(id)
 		return t.Title, ok && t.DoneAt == nil
 	})
-}
-
-func taskGateRecord(g db.TodoBlockerRow) assistantwire.TaskGateRecord {
-	gate := assistantwire.TaskGateRecord{
-		ID: assistantwire.TodoBlockerID(g.ID), Kind: assistantwire.TaskGateKind(g.Kind), Target: g.TargetRef,
-		Condition: assistantwire.TaskGateCondition(g.ConditionJSON), State: assistantwire.TaskGateState(g.State), EdgeEpoch: g.EdgeEpoch,
-		CreatedAt: g.CreatedAt, UpdatedAt: g.UpdatedAt,
-	}
-	if g.ResolvedAt != nil {
-		gate.ResolvedAt = *g.ResolvedAt
-	}
-	return gate
 }

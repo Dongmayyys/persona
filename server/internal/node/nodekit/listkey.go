@@ -75,6 +75,12 @@ func ListKeyWithCompleteness(list []proto.Session, size int, incomplete bool) st
 			w.b.WriteString("lineage:")
 			w.quote(h.AskingParentSessionID, '/')
 			w.int(unixOf(&h.StartedAt), '/')
+			// Keep the existing key for ordinary rows and encode each runtime hint independently.
+			if h.RuntimeFollowup || h.RuntimeDispatch || h.ScheduledRun {
+				w.str(strconv.FormatBool(h.RuntimeFollowup), '/')
+				w.str(strconv.FormatBool(h.RuntimeDispatch), '/')
+				w.str(strconv.FormatBool(h.ScheduledRun), '/')
+			}
 			w.str(strconv.FormatBool(h.AgentIntroduced), '\n')
 		}
 		if a := s.Aliases(); len(a) > 0 { // the ids its conversation went by, which the manager finds it by (agyaliases.go)
@@ -90,6 +96,13 @@ func ListKeyWithCompleteness(list []proto.Session, size int, incomplete bool) st
 		}
 		writeContextBreakdownKey(&w, s.ContextBreakdown())
 		writeUltracodeKey(&w, s)
+		if q := s.PendingModelValue(); q != nil {
+			w.b.WriteString("pending_model:")
+			w.quote(q.Model, '/')
+			w.quote(q.Effort, '/')
+			w.int(q.At.UnixNano(), '/')
+			w.quote(q.Error, '\n')
+		}
 		if s.ServiceTier != "" || len(s.ServiceTiers) > 0 {
 			fmt.Fprintf(&w.b, "speed:%q/%v\n", s.ServiceTier, s.ServiceTiers)
 		}
@@ -323,6 +336,9 @@ func (w *keyWriter) caps(c *proto.SessionCapabilities) {
 	if c.Model != nil {
 		w.b.WriteString(" model=" + strconv.FormatBool(*c.Model))
 	}
+	if c.ModelQueue {
+		w.b.WriteString(" model_queue=true")
+	}
 	if c.Close != nil {
 		w.b.WriteString(" close=" + strconv.FormatBool(*c.Close))
 	}
@@ -375,6 +391,17 @@ func writeContextBreakdownKey(w *keyWriter, bd *proto.ContextBreakdown) {
 		} else {
 			w.int(int64(*p), '/')
 		}
+	}
+	for _, server := range bd.MCPServers {
+		w.quote(server.Name, '/')
+		w.int(int64(server.EagerTools), '/')
+		w.int(int64(server.LazyTools), '/')
+		w.int(int64(server.EstimatedTokens), '/')
+		w.str(strconv.FormatBool(server.ConfiguredOnly), '/')
+	}
+	for _, source := range bd.RuleSources {
+		w.quote(source.Label, '/')
+		w.int(int64(source.EstimatedTokens), '/')
 	}
 	w.b.WriteByte('\n')
 }

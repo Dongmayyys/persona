@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/codexq/codexqtest"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
+	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -90,6 +91,7 @@ type fleetNode struct {
 	sessions          []proto.Session
 	lists             int // how many times its whole list was read (Sessions)
 	connected         time.Time
+	generation        *byte
 	// away: its node is not connected (Summary and List say not reachable); its sessions stay as last listed.
 	away bool
 	// shownUntil: shown as before until then while its node is away (Shown, devices.Shown.Until); unlisted: its node
@@ -167,7 +169,7 @@ func (d *fleetDevs) Has(id string) bool {
 }
 
 func (d *fleetDevs) NodeAnnounced(_, capability string) bool {
-	return capability == nodeproto.ParkWatch
+	return capability == nodeproto.ParkWatch || capability == nodeproto.StartSessionID // a node that takes the hub's session id
 }
 func (d *fleetDevs) SetKeep(map[string][]string) {}
 
@@ -265,7 +267,7 @@ func (d *fleetDevs) Shown(id string) (devices.Shown, bool) {
 	if n == nil {
 		return devices.Shown{}, false
 	}
-	return devices.Shown{Listed: !n.unlisted, Until: n.shownUntil}, true
+	return devices.Shown{Listed: !n.unlisted, Until: n.shownUntil, Generation: n.generation}, true
 }
 
 func (d *fleetDevs) AtomicSessionsSnapshot(dst []proto.Session, id string) ([]proto.Session, bool, bool) {
@@ -1014,6 +1016,7 @@ type fleetTest struct {
 }
 
 func (s *Service) snapshotWithCards(ctx context.Context) Snapshot {
+	s.loadWorkReport(ctx) // snapshot only reads the work: publishSnapshot loads it first
 	return s.addSnapshotCards(ctx, s.snapshot(ctx))
 }
 
@@ -1809,6 +1812,17 @@ func (m *planMemStore) TaskPlansByID(ctx context.Context, ids []string) ([]db.Ta
 		}
 	}
 	return out, nil
+}
+
+func (m *planMemStore) StartedTaskPlansForTodo(_ context.Context, todoID string) (out []db.TaskPlanRow, err error) {
+	m.pmu.Lock()
+	defer m.pmu.Unlock()
+	for _, row := range m.plans {
+		if plan := planFromRow(row); plan.State == planStarted && slices.ContainsFunc(plan.Tasks, func(task PlanTask) bool { return task.TodoID == todoID }) {
+			out = append(out, row)
+		}
+	}
+	return
 }
 
 func (m *planMemStore) TaskPlansMadeSince(_ context.Context, since time.Time) ([]db.TaskPlanRow, error) {
@@ -3642,17 +3656,11 @@ func (e *supervisedEnv) holdDone() {
 // check that follows does not depend on the delay's timer firing in time.
 func (e *supervisedEnv) finishNow() {
 	e.t.Helper()
-	book := e.s.turnsBook()
 	gen := 0
 	waitFor(e.t, "the turn's end tracked", func() bool {
-		book.mu.Lock()
-		defer book.mu.Unlock()
-		tr := book.turns["mac/"+supAgent]
-		if tr == nil {
-			return false
-		}
-		gen = tr.gen
-		return true
+		var ok bool
+		gen, ok = donealert.TurnGen(e.s.turnsBook(), "mac/"+supAgent)
+		return ok
 	})
 	e.s.notifyFinishedNow("mac", supAgent, gen, e.s.notifyTimings(), supervisionEnd{})
 	// A push and a Feishu card the decision made go out on goroutines of their own (deliver, feishuAgentDone), and
@@ -4766,7 +4774,7 @@ func (e *privacyExt) AgentTools(_ context.Context, assistant bool) ([]proto.Tool
 
 func (e *privacyExt) CallTool(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool) (proto.ToolResult, bool) {
 	if name == "mail_search" {
-		e.called = append(e.called, name)
+		e.Called = append(e.Called, name)
 		return proto.TextResult("mail result", false), true
 	}
 	if !assistant {
@@ -4776,7 +4784,7 @@ func (e *privacyExt) CallTool(ctx context.Context, machine, session, name string
 }
 
 func (e *privacyExt) AssistantLark(context.Context) (proto.AssistantLark, error) {
-	e.called = append(e.called, "assistant.lark")
+	e.Called = append(e.Called, "assistant.lark")
 	return e.lark, nil
 }
 

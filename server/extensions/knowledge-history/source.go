@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"time"
 
@@ -48,7 +47,7 @@ func (d *historyDriver) sourceState(src history.KBHistorySource, info *history.A
 	if why != "deferred" {
 		return sourceState{State: why}
 	}
-	return d.deferredState(src.Name, p, e, sel, info)
+	return d.deferredStateFor(src, p, e, sel, info)
 }
 
 // deferredState records whether a person requested another try or the
@@ -56,6 +55,11 @@ func (d *historyDriver) sourceState(src history.KBHistorySource, info *history.A
 // last reported mode and each chat's own DeferredFill: a process that stopped after changing the source status but
 // before requeuing every chat must not strand the ones still carrying the old mode.
 func (d *historyDriver) deferredState(source string, p Plan, e Assets, sel Rules, info *history.ArchiveSource) sourceState {
+	return d.deferredStateFor(history.KBHistorySource{Name: source}, p, e, sel, info)
+}
+
+func (d *historyDriver) deferredStateFor(src history.KBHistorySource, p Plan, e Assets, sel Rules, info *history.ArchiveSource) sourceState {
+	source := src.Name
 	st := readStatus(d.data)[source]
 	state := sourceState{State: "deferred", Requeue: st.RequeueDeferred}
 	if state.Requeue || info.HistoryFill == "" {
@@ -65,7 +69,11 @@ func (d *historyDriver) deferredState(source string, p Plan, e Assets, sel Rules
 		state.ModeChanged = true
 		return state
 	}
+	deferChats := normalizeChatList(src.DeferChats)
 	for _, r := range planReading(p, sel) {
+		if matchesChatList(deferChats, r.chat.ID) {
+			continue
+		}
 		id := archiveID(r.chat.FiledAs, r.chat.ID)
 		hs, ok, err := e.HistoryState(id)
 		if err == nil && ok && hs.State == history.HistoryDeferred && Covers(hs.Plan, r.need) &&
@@ -100,13 +108,13 @@ func (d *historyDriver) completion(source string, p Plan, info *history.ArchiveS
 	if info != nil && info.HistoryAnchors {
 		u := unlistedNeed(sel, source)
 		if personal || u.Read {
-			cache, err := loadHistoryAnchors(d.data, source)
-			if err != nil || !cache.Done || (u.Read && u.Days > 0 && e != nil && !cache.covers(e.CutoffFor(u.Days))) {
+			summary, err := loadHistoryAnchorsSummary(d.data, source)
+			if err != nil || !summary.Done || (u.Read && u.Days > 0 && e != nil && !summary.covers(e.CutoffFor(u.Days))) {
 				return ""
 			}
 			// The last search page can be durable before the plan update,
 			// even if every listed chat already finished.
-			if u.Read && len(unlistedChats(p, cache.Anchors)) > 0 {
+			if u.Read && len(summary.unlistedChats(p)) > 0 {
 				return ""
 			}
 		}
@@ -241,6 +249,14 @@ func (d *historyDriver) runOnce(ctx context.Context) error {
 	for _, i := range order {
 		src := approved[i]
 		info := infos[src.Name]
+		if !info.History {
+			d.setStatus(src.Name, func(st *sourceStatus) {
+				if st.State != "error" {
+					st.State = "unavailable"
+				}
+			})
+			continue
+		}
 		// Recheck consent and completion after backup and any preceding source.
 		if !d.sourceState(src, &info, e, e.Selection()).due() {
 			continue
@@ -339,6 +355,7 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 	d.sourceCfg = src
 	d.pageOverride = src.PageLimit            // The first window can be planned before the first gate.
 	d.runLast = normalizeRunLast(src.RunLast) // so is the first pick, and nothing carries over from another source
+	d.deferChats = normalizeChatList(src.DeferChats)
 	name := src.Name
 	d.running.Store(&name)
 	status := d.status(src.Name)
@@ -418,6 +435,18 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 		if err != nil {
 			return halt(true, "anchors_unreadable")
 		}
+		defer func() {
+			anchors.releaseActiveChat()
+			if anchors.evicted {
+				var evictedChats, evictedEntries int64
+				if anchors.lru != nil {
+					evictedChats = anchors.lru.evictedChats
+					evictedEntries = anchors.lru.evictedEntries
+				}
+				d.logf("kbhistory: anchors lru resident_entries=%d resident_bytes=%d evicted_chats=%d evicted_entries=%d reloads=%d full_scans=%d",
+					anchors.residentAnchorCount(), anchors.residentAnchorBytes(), evictedChats, evictedEntries, anchors.reloadCount, anchors.fullScanReloads)
+			}
+		}()
 	}
 	work, days, err := d.sourceWork(ctx, e, anchors, requeueAll, info.HistoryFill)
 	if err != nil {
@@ -446,9 +475,21 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 			// Keep the full status mirror, scheduling whole chats plus personal chats that already have unread
 			// numeric anchor windows. Personal chats without ready anchors wait for stepAnchors to feed them or
 			// for finishSearch once the anchor search completes.
-			work = slices.DeleteFunc(work, func(w historyWork) bool {
-				return !w.need.Whole && !d.personalReadyDuringSearch(e, w, anchors)
-			})
+			filtered := work[:0]
+			for _, w := range work {
+				if w.need.Whole {
+					filtered = append(filtered, w)
+					continue
+				}
+				ready, err := d.personalReadyDuringSearch(e, w, anchors)
+				if err != nil {
+					return halt(true, "anchors_unreadable")
+				}
+				if ready {
+					filtered = append(filtered, w)
+				}
+			}
+			work = filtered
 		} else {
 			added, err := d.addUnlisted(ctx, anchors)
 			if err != nil {
@@ -539,12 +580,20 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 			return false, halt(false, "plan_gone")
 		}
 		sel := e.Selection()
-		released, err := releaseDeferredChats(ctx, e, name, p, sel, d.now().UTC())
+		released, err := releaseDeferredChats(ctx, e, name, p, sel, d.now().UTC(), d.deferChats)
 		if err != nil {
 			return false, failed(ctx, "state_save_failed", err)
 		}
 		for _, w := range released {
-			if search == nil || w.need.Whole || d.personalReadyDuringSearch(e, w, anchors) {
+			if search == nil || w.need.Whole {
+				pending = append(pending, w)
+				continue
+			}
+			ready, err := d.personalReadyDuringSearch(e, w, anchors)
+			if err != nil {
+				return false, halt(true, "anchors_unreadable")
+			}
+			if ready {
 				pending = append(pending, w)
 			}
 		}
@@ -637,7 +686,11 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 						anchors.reach(d.now(), e.CutoffFor(need.Days), e.Zone())
 						search = &historyAnchorSearch{cache: anchors, zone: e.Zone()}
 					}
-					if !d.personalReadyDuringSearch(e, historyWork{chat: c, id: w.id, need: need}, anchors) {
+					ready, err := d.personalReadyDuringSearch(e, historyWork{chat: c, id: w.id, need: need}, anchors)
+					if err != nil {
+						return halt(true, "anchors_unreadable")
+					}
+					if !ready {
 						work = append(work[:i], work[i+1:]...)
 						continue
 					}
@@ -645,6 +698,9 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 				w.chat, w.need = c, need
 				d.beginTurn(w)
 				done, err := d.step(ctx, w, anchors)
+				if anchors != nil {
+					anchors.releaseActiveChat()
+				}
 				if err != nil {
 					return err
 				}
@@ -712,7 +768,11 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 					anchorTurn = true
 					restartedSearch = true
 				}
-				if !d.personalReadyDuringSearch(e, historyWork{chat: c, id: w.id, need: need}, anchors) {
+				ready, err := d.personalReadyDuringSearch(e, historyWork{chat: c, id: w.id, need: need}, anchors)
+				if err != nil {
+					return halt(true, "anchors_unreadable")
+				}
+				if !ready {
 					gone = true
 					break
 				}
@@ -746,6 +806,9 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 			}
 		}
 		d.endTurn(w)
+		if anchors != nil {
+			anchors.releaseActiveChat()
+		}
 		if gone {
 			work = append(work[:i], work[i+1:]...)
 			continue
@@ -839,7 +902,14 @@ func (d *historyDriver) sourceWork(ctx context.Context, e Assets, anchors *histo
 			return nil, 0, halt(true, "state_unreadable", "chat", historyHash(d.key, w.chat.FiledAs, w.chat.ID))
 		}
 		ref := historyHash(d.key, w.chat.FiledAs, w.chat.ID)
-		if st.State == history.HistoryDeferred && (requeueAll || fill != "" && st.DeferredFill != "" && st.DeferredFill != fill) {
+		if !st.Finished() && d.isDeferredByConfig(w.chat.ID) {
+			if st.State != history.HistoryDeferred || st.Retries > 0 || st.Stalls > 0 || st.ZeroYieldRetries > 0 || !st.RetryAt.IsZero() {
+				applyConfigDefer(&st)
+				if err := d.saveState(ctx, e, w, &st); err != nil {
+					return nil, 0, err
+				}
+			}
+		} else if st.State == history.HistoryDeferred && (requeueAll || fill != "" && st.DeferredFill != "" && st.DeferredFill != fill) {
 			// Both manual and mode-based releases enforce the same visibility boundary.
 			releaseDeferred(&st)
 			if err := d.saveState(ctx, e, w, &st); err != nil {
@@ -903,7 +973,11 @@ func (d *historyDriver) enqueueReadyPersonalChats(e Assets, work []historyWork, 
 		if err != nil {
 			return nil, halt(true, "state_unreadable", "chat", historyHash(d.key, w.chat.FiledAs, w.chat.ID))
 		}
-		if !d.personalStateReadyDuringSearch(e, w, st, anchors) {
+		ready, err := d.personalStateReadyDuringSearch(e, w, st, anchors)
+		if err != nil {
+			return nil, halt(true, "anchors_unreadable")
+		}
+		if !ready {
 			continue
 		}
 		w = queued(w, st, false)

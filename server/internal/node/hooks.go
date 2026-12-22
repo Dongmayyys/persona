@@ -19,7 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
-	"github.com/nwverse/persona/server/internal/node/readonlyguard"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -117,6 +117,17 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 					rows = nil
 				}
 				out = n.receipts.Observe(in, rows, out)
+				if events, noRef := larkgateport.PostToolDocWriteEvents(in.ToolName, toolInput, []byte(in.ToolResponse), sid); n.peer != nil {
+					if len(events) > 0 {
+						gp := n.gates()
+						for _, sent := range events {
+							go gp.reportSent(n, sent, nil, false, nil)
+						}
+					}
+					if noRef {
+						n.logf("assistant: doc_cli_write_no_ref")
+					}
+				}
 			}
 			if attach != nil && in.HookEventName == "PostToolUse" && in.AgentID == "" && !req.Resume && n.peer != nil {
 				out = attach(sid, in.ToolName, out)
@@ -160,6 +171,9 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		if reason, deny := n.answerOnly.Deny(sid, in.ToolName, time.Now()); deny { // answer-again is reply-only (#33624 R2-Q5)
 			return preToolDecision("deny", reason), nil
 		}
+		if in.ToolName == "EnterPlanMode" {
+			n.preserveSessionPlanThen(sid, in.PermissionMode, proto.ModePlan)
+		}
 		if name, ok := compat.PersonaMCPTool(in.ToolName); ok {
 			session := n.canonicalAssistantSession(sid)
 			if !n.localToolVisibleThrough(ctx, session, name, toolfold.SOTAAuthority(name)) {
@@ -172,8 +186,8 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	// looked up (a re-read of the transcript's tail) and its claude is watched (#2474). Never take this fast path
 	// before hub state finishes loading or for any guest/revoked-guest session.
 	isGuestEarly, _, _, _, _ := n.guestSessionInfoFast(sid, in.Cwd)
-	if in.HookEventName == "PreToolUse" && in.ToolName == "Bash" && !bashNamesCua(toolInput) && !bashNamesOp(toolInput) && n.recordsLoaded() && !isGuestEarly && !n.isAssistantSession(sid) && !req.WriteBoundary {
-		return nil, nil // not a conversation started with the write boundary either: that one is checked below
+	if in.HookEventName == "PreToolUse" && in.ToolName == "Bash" && !bashNamesCua(toolInput) && !bashNamesOp(toolInput) && n.recordsLoaded() && !isGuestEarly && !n.isAssistantSession(sid) && !req.WriteBoundary && !n.hasSessionContentTaint(sid) {
+		return nil, nil // not a conversation started with the write boundary or content taint either: checked below
 	}
 
 	createdAt := time.Now().UTC() // legacy client without occurrence transport
@@ -289,6 +303,17 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			return preToolDecision("deny", "Bash is not available in guest sessions."), nil
 		}
 		if !n.isAssistantSession(sid) {
+			if out, handled, err := n.taintPivotOutcome(ctx, sid, in.Cwd, c.Command, in.PermissionMode, ix); handled || err != nil {
+				if err != nil {
+					return nil, err
+				}
+				if out.decision == "deny" || (out.decision != "" && !req.WriteBoundary) {
+					return preToolDecision(out.decision, out.reason), nil
+				}
+				if out.decision == "" {
+					return nil, nil
+				}
+			}
 			if !req.WriteBoundary {
 				return nil, nil
 			}
@@ -319,7 +344,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			Plan string `json:"plan"`
 		}
 		_ = json.Unmarshal(in.ToolInput, &p)
-		ix.Kind, ix.Plan, ix.PlanThen = proto.IxPlan, p.Plan, n.planThen(sid)
+		ix.Kind, ix.Plan, ix.PlanThen = proto.IxPlan, p.Plan, n.exitPlanThen(sid)
 		// The terminal's own dialog may decide the plan while the card still waits (the card is not always
 		// withdrawn then): the footer is watched from now, until the card is answered.
 		ctx, answered, stop := n.decided.Watch(ctx, in)
@@ -351,7 +376,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			return permissionDecision(map[string]any{"behavior": "deny", "message": msg}), nil
 		}
 		n.receipts.Save(ix, res, hooks.PermissionScope(in), hooks.PermissionKey(in))
-		mode := cmp.Or(proto.PlanAfterMode(ix.PlanThen), res.Mode, proto.ModeBypass)
+		mode := secgate.ResolvedPlanAfterMode(ix.PlanThen, res.Mode, proto.ModeBypass, n.isDispatchReadonly(sid))
 		if n.peer != nil && res.ModeActor != nil {
 			_ = n.peer.Notify(proto.EventModeSet, proto.ModeSetEvent{SessionID: sid, From: in.PermissionMode, To: mode, Actor: res.ModeActor})
 		}
@@ -414,8 +439,8 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		foldMeta := compat.IsFoldMetaTool(in.ToolName)
 		foldInner, foldArgs, foldOK := compat.FoldInnerCall(in.ToolName, toolInput)
 		ix.Kind, ix.Summary = proto.IxPermission, toolSummary(in.ToolName, toolInput)
-		ix.LoopPathsVerified = !foldMeta && ix.Cwd == in.Cwd && readonlyguard.LoopPaths(in.ToolName, toolInput, in.Cwd)
-		ix.WorkspaceWriteVerified = !foldMeta && !n.isDispatchReadonly(sid) && ix.Cwd == in.Cwd && readonlyguard.WorkspaceWrite(in.PermissionMode, in.ToolName, toolInput, in.Cwd)
+		ix.LoopPathsVerified, ix.ReadPathsVerified = secgate.ReadPaths(in.ToolName, toolInput, in.Cwd, ix.Cwd)
+		ix.WorkspaceWriteVerified = !foldMeta && !n.isDispatchReadonly(sid) && ix.Cwd == in.Cwd && secgate.WorkspaceWrite(in.PermissionMode, in.ToolName, toolInput, in.Cwd)
 		if foldOK {
 			ix.ToolName = compat.FoldCanonicalName(in.ToolName, toolInput)
 			ix.ToolInput = foldArgs
@@ -451,7 +476,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		// Inbox handling conversations process untrusted external input, so never offer a whole-tool
 		// Bash session grant that would auto-approve arbitrary later shell mutations (#15267).
 		// Guests never receive hub-remembered Always allow grants.
-		if assistant && !isGuest && !(in.ToolName == "Bash" && n.assistantOrigin(sid) == originInbox) {
+		if assistant && !isGuest && !n.taintEnforcesSession(sid) && !(in.ToolName == "Bash" && n.assistantOrigin(sid) == originInbox) {
 			alwaysKey := "tool:" + in.ToolName
 			if scope := fileRuleScope(in.ToolName, toolInput); scope != "" {
 				// Claude Code matches path rules on Read and Edit only; Edit(path) covers every file-editing tool,
@@ -504,11 +529,11 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			// A malformed envelope (foldOK=false) grants nothing; the MCP server
 			// rejects the call anyway, and the one-shot allow still lets the chain
 			// return its validation error.
-			if res.Always && foldOK {
+			if res.Always && foldOK && !n.taintEnforcesSession(sid) {
 				n.foldGrants.Grant(sid, foldInner)
 				n.logf("fold always-grant %s for session %s", foldInner, short(sid))
 			}
-		case res.Always && !assistant && !isGuest:
+		case res.Always && !assistant && !isGuest && !n.taintEnforcesSession(sid):
 			d["updatedPermissions"] = []any{map[string]any{
 				"type": "addRules", "rules": []any{rule},
 				"behavior": "allow", "destination": "session",
@@ -549,11 +574,10 @@ func paneKindOK(n *Node, pane string) bool {
 	return true
 }
 
-func (n *Node) dispatchReadonlyDecision(ctx context.Context, req sockRequest, in hookInput) (any, bool) {
-	sid, stCwd := string(in.SessionID), ""
+func (n *Node) dispatchReadonlyClassifier(ctx context.Context, sid string, fallbackCwd func() string) func(string, []string, string) (bool, bool) {
 	var cfg proto.AssistantLark
 	loaded, known := false, false
-	classify := func(cmd string, args []string, cwd string) (bool, bool) {
+	return func(cmd string, args []string, cwd string) (bool, bool) {
 		if !loaded {
 			cfg, known = n.assistantLarkKnown(ctx)
 			loaded = true
@@ -562,7 +586,11 @@ func (n *Node) dispatchReadonlyDecision(ctx context.Context, req sockRequest, in
 		if i := gateOf(cfg.Gates, cmd); i >= 0 {
 			if gateUsageRequested(args) {
 				_, launch := n.assistantOriginCwd(sid)
-				return true, readonlyguard.GateUsageAllowed(valid, larkgateport.LocalQuery(cfg.Gates[i].Command, args, nil, literal), launch, stCwd, func(dir string) bool { return n.hasGateUsageWrapper(dir, cfg.Gates[i]) })
+				fb := ""
+				if fallbackCwd != nil {
+					fb = fallbackCwd()
+				}
+				return true, secgate.GateUsageAllowed(valid, larkgateport.LocalQuery(cfg.Gates[i].Command, args, nil, literal), launch, fb, func(dir string) bool { return n.hasGateUsageWrapper(dir, cfg.Gates[i]) })
 			}
 			return true, valid && proveGateReadOnlyArgs(cfg, i, args, cwd, literal)
 		}
@@ -571,6 +599,11 @@ func (n *Node) dispatchReadonlyDecision(ctx context.Context, req sockRequest, in
 		}
 		return true, valid && proveLarkCLIReadOnlyArgs(cfg, args, n.larkCLIRiskIn(ctx, cfg, true), n.isRemoteRuntimeSession(sid), false) == ""
 	}
+}
+
+func (n *Node) dispatchReadonlyDecision(ctx context.Context, req sockRequest, in hookInput) (any, bool) {
+	sid, stCwd := string(in.SessionID), ""
+	classify := n.dispatchReadonlyClassifier(ctx, sid, func() string { return stCwd })
 	lookup := func() (string, bool, bool) {
 		st, ok := n.state.get(sid)
 		stCwd = st.Cwd
@@ -580,8 +613,8 @@ func (n *Node) dispatchReadonlyDecision(ctx context.Context, req sockRequest, in
 	if in.MCPServer != nil && in.MCPServer.Name != "" {
 		mcpServer = in.MCPServer.Name
 	}
-	if v, enforced := readonlyguard.EvaluateDispatchReadonly(in.HookEventName, sid, in.ToolName, mcpServer, json.RawMessage(in.ToolInput), in.Cwd, req.ReportOnly, req.DispatchReadonly, lookup, func() error { return n.awaitStateLoaded(ctx) }, classify, n.dir, identity.DataDir(n.home)); enforced && !v.Allowed {
-		return preToolDecision("deny", i18n.T(i18n.From(ctx), "node-dispatch-readonly."+v.Code, i18n.Args{"subject": v.Subject})), true
+	if verdict, enforced := secgate.EvaluateDispatchReadonly(in.HookEventName, sid, in.ToolName, mcpServer, json.RawMessage(in.ToolInput), in.Cwd, req.ReportOnly, req.DispatchReadonly, lookup, func() error { return n.awaitStateLoaded(ctx) }, classify, n.dir, identity.DataDir(n.home)); enforced {
+		return n.hooks.ReadonlyDecision(ctx, in, verdict, n.reportReadonlyStop)
 	}
 	return nil, false
 }
@@ -702,7 +735,7 @@ func (n *Node) askOnce(ctx context.Context, ix proto.Interaction) (proto.Resolut
 // refresh once the last active interaction for that session finishes.
 func (n *Node) enterActiveAsk(ctx context.Context, ix proto.Interaction) func() {
 	id := ix.SessionID
-	first, leave := n.activeAsks.Enter(ctx, ix)
+	first, leave := n.activeAskTable().Enter(ctx, ix)
 	if first && n.isOutsideListed(id) {
 		n.outsideListGen.Add(1)
 		n.flushOutsideSessions(ctx)
@@ -715,65 +748,13 @@ func (n *Node) enterActiveAsk(ctx context.Context, ix proto.Interaction) func() 
 	}
 }
 
-// fileRuleScope is the permission rule content for a file tool's call: its file's directory and below
-// ("//abs/dir/**"), or "" for another tool or a path that is not absolute.
+// fileRuleScope delegates the pure path-scope rule to internal/hooks.
 func fileRuleScope(name string, input json.RawMessage) string {
-	switch name {
-	case "Read", "Edit", "Write", "MultiEdit", "NotebookEdit":
-	default:
-		return ""
-	}
-	var a struct {
-		FilePath     string `json:"file_path"`
-		NotebookPath string `json:"notebook_path"`
-	}
-	_ = json.Unmarshal(input, &a)
-	p := a.FilePath
-	if p == "" {
-		p = a.NotebookPath
-	}
-	if p == "" || !filepath.IsAbs(p) {
-		return ""
-	}
-	dir := filepath.ToSlash(filepath.Dir(p))
-	if !strings.HasPrefix(dir, "/") {
-		dir = "/" + dir // a Windows drive path
-	}
-	return "/" + strings.TrimSuffix(dir, "/") + "/**"
+	return hooks.FileRuleScope(name, input)
 }
 
 func toolSummary(name string, input json.RawMessage) string {
-	var m map[string]any
-	_ = json.Unmarshal(input, &m)
-	pick := func(keys ...string) string {
-		for _, k := range keys {
-			if s, ok := m[k].(string); ok && s != "" {
-				return s
-			}
-		}
-		return ""
-	}
-	switch name {
-	case "Bash":
-		return pick("command")
-	case "Edit", "Write", "Read", "MultiEdit", "NotebookEdit":
-		return pick("file_path", "notebook_path")
-	case "WebFetch":
-		return pick("url")
-	case "WebSearch":
-		return pick("query")
-	}
-	if s := pick("description", "command", "path", "url", "query", "prompt"); s != "" {
-		return s
-	}
-	// The summary is a push's body, shown on the lock screen: never an argument named like a credential (#4734).
-	if s := proto.ArgGist(input); s != "" {
-		return snippet(s)
-	}
-	if s := proto.RedactArgs(input); s != "" && s != "{}" && s != "null" {
-		return snippet(s)
-	}
-	return name
+	return hooks.ToolSummary(name, input)
 }
 
 // callerTools are the agents' own tools that act for the agent calling them: the manager's
