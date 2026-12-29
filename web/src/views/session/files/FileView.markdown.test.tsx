@@ -309,3 +309,21 @@ describe("FileView Markdown links", () => {
     expect(onOpenPath).not.toHaveBeenCalled();
   });
 });
+
+it.each([["image/png", "img"], ["application/pdf", "iframe"]])("versions the signed %s preview URL on change", async (mime, selector) => {
+  const { fsLive } = await import("../../../lib/fs-live");
+  let change: () => void;
+  vi.spyOn(fsLive, "watch").mockImplementation((opts, notify) => {
+    change = () => notify({ dirs: opts.paths, git: false });
+    return { stop: vi.fn(), update: vi.fn() };
+  });
+  markdownFile = file({ mime, stream: true, revision: "one" });
+  await act(async () => root.render(<FileView mid="preview" path={markdownFile.path} onClose={() => {}} onOpenPath={() => {}} />));
+  await flush();
+  const src = () => host.querySelector(selector)?.getAttribute("src");
+  expect(src()).toContain("revision=one&sig=");
+  markdownFile = { ...markdownFile, revision: "two" };
+  act(() => change());
+  await flush();
+  expect(src()).toContain("revision=two&sig=");
+});

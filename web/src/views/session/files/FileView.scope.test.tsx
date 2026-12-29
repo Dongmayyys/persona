@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../../i18n";
 import type { MarkdownAnchor } from "../../../lib/comments";
+import { fsLive } from "../../../lib/fs-live";
 import { FILE_WRITE_FEATURE } from "../../../lib/file-ops";
 import type { FileContent } from "../../../lib/files";
 
@@ -355,4 +356,49 @@ describe("FileView prop scoping without remount", () => {
     expect(back).toBeTruthy();
     expect(back!.disabled).toBe(false);
   });
+});
+
+function watchFile() {
+  let change: () => void;
+  const watch = vi.spyOn(fsLive, "watch").mockImplementation((opts, notify) => {
+    change = () => notify({ dirs: opts.paths, git: false });
+    return { stop: vi.fn(), update: vi.fn() };
+  });
+  return { watch, change: () => act(() => change()) };
+}
+
+it.each(["preview", "source", "text"])("refreshes %s in place without resetting the scroller", async (mode) => {
+  const live = watchFile();
+  const path = mode === "text" ? "note.txt" : "note.md";
+  const file = { ...mdFile(`/w/${path}`, "old"), mime: "text/plain" };
+  await act(async () => root.render(<FileView mid="m" path={path} cwd="/w" onClose={() => {}} onOpenPath={() => {}} />));
+  await act(async () => pendingRequests[0].resolve(file));
+  if (mode === "source") act(() => byLabel(t("session-files-fileview.mode_source"))!.click());
+  const selector = `[data-testid="file-${mode === "preview" ? "markdown" : "code"}"]`;
+  const el = host.querySelector(selector)!;
+  el.scrollTop = 75;
+  live.change();
+  expect(el.textContent).toContain("old");
+  expect(host.querySelector(selector)).toBe(el);
+  await act(async () => pendingRequests[1].resolve({ ...file, revision: "r2", text: "new" }));
+  expect(host.querySelector(selector)).toBe(el);
+  expect(el.scrollTop).toBe(75);
+  expect(el.textContent).toContain("new");
+});
+
+it("watches a resolved parent without cwd and fences an outstanding read when editing starts", async () => {
+  const live = watchFile();
+  const file = mdFile("/w/n.md");
+  await act(async () => root.render(<FileView mid="m" path={file.path} onClose={() => {}} onOpenPath={() => {}} />));
+  await act(async () => pendingRequests[0].resolve(file));
+  expect(live.watch.mock.calls[0][0]).toMatchObject({ cwd: "/w", paths: ["/w"] });
+  live.change();
+  act(() => byLabel(t("files-editor.edit"))!.click());
+  const editor = host.querySelector('[data-testid="file-edit-stub"]');
+  expect(editor).not.toBeNull();
+  expect(pendingRequests[1].signal?.aborted).toBe(true);
+  live.change();
+  await act(async () => pendingRequests[1].resolve({ ...file, revision: "r2", text: "external" }));
+  expect(pendingRequests).toHaveLength(2);
+  expect(host.querySelector('[data-testid="file-edit-stub"]')).toBe(editor);
 });
