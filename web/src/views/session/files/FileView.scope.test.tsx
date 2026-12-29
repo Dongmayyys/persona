@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../../i18n";
 import type { MarkdownAnchor } from "../../../lib/comments";
+import { ApiError } from "../../../lib/api";
 import { fsLive } from "../../../lib/fs-live";
 import { FILE_WRITE_FEATURE } from "../../../lib/file-ops";
 import type { FileContent } from "../../../lib/files";
@@ -401,4 +402,25 @@ it("watches a resolved parent without cwd and fences an outstanding read when ed
   await act(async () => pendingRequests[1].resolve({ ...file, revision: "r2", text: "external" }));
   expect(pendingRequests).toHaveLength(2);
   expect(host.querySelector('[data-testid="file-edit-stub"]')).toBe(editor);
+});
+
+it("restores the partial top line after deletion and recreation without a second browser scroll adjustment", async () => {
+  const live = watchFile();
+  const file = { ...mdFile("/w/n.txt", "line\n".repeat(400)), mime: "text/plain" };
+  await act(async () => root.render(<FileView mid="m" path={file.path} onClose={() => {}} onOpenPath={() => {}} />));
+  await act(async () => pendingRequests[0].resolve(file));
+  const scroller = () => host.querySelector<HTMLElement>('[data-testid="file-code"]');
+  const original = scroller()!;
+  original.scrollTop = 2300;
+  await act(async () => {
+    original.dispatchEvent(new Event("scroll"));
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  });
+  live.change();
+  await act(async () => pendingRequests[1].reject(new ApiError(404, "gone", { code: "not_found" })));
+  expect(scroller()).toBeNull();
+  live.change();
+  await act(async () => pendingRequests[2].resolve({ ...file, revision: "r2" }));
+  expect(scroller()?.scrollTop).toBe(2300);
+  expect(scroller()?.style.overflowAnchor).toBe("none");
 });

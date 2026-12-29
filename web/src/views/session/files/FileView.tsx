@@ -965,17 +965,19 @@ function CodeView({ doc, file, text, line, lineTo, note, where, source, keep }: 
   }, [line, lines.length, jumpTo]);
 
   // Opened without a line: back where it was last scrolled (its first line on screen), read on until that is there.
-  const back = useRef(line || !keep ? 0 : (keptSpot(keep.mid, keep.path, keep.view)?.line ?? 0));
+  const back = useRef(line || !keep ? undefined : keptSpot(keep.mid, keep.path, keep.view));
   useEffect(() => {
-    if (back.current > lines.length && next > 0 && !loadingMore && !pageError) void more();
+    if ((back.current?.line ?? 0) > lines.length && next > 0 && !loadingMore && !pageError) void more();
   }, [lines.length, next, loadingMore, pageError, more]);
   useLayoutEffect(() => {
     const el = scroller.current;
-    const want = back.current;
+    const want = back.current?.line;
     if (!want || !el || (want > lines.length && next > 0 && !pageError)) return;
-    back.current = 0;
+    const offset = back.current?.offset ?? 0;
+    back.current = undefined;
     jumpTo(Math.min(want, lines.length), "top");
-  }, [lines.length, next, pageError, jumpTo]);
+    if (!wrapped && offset > 0 && offset < LH) el.scrollTop += offset;
+  }, [lines.length, next, pageError, jumpTo, wrapped]);
 
   // Refine pending jumps (after toggling wrap, or once a large wrapped file's window mounts the target row).
   useLayoutEffect(() => {
@@ -1002,7 +1004,11 @@ function CodeView({ doc, file, text, line, lineTo, note, where, source, keep }: 
   useKeepScroll(
     scroller,
     keep,
-    (el) => ({ line: wrapped ? firstVisibleCodeLine(el, PAD, LH) : Math.floor(Math.max(0, el.scrollTop - PAD) / LH) + 1 }),
+    (el) => {
+      if (wrapped) return { line: firstVisibleCodeLine(el, PAD, LH) };
+      const y = Math.max(0, el.scrollTop - PAD);
+      return { line: Math.floor(y / LH) + 1, offset: y % LH };
+    },
     lines.length > 0,
   );
 
@@ -1090,7 +1096,8 @@ function CodeView({ doc, file, text, line, lineTo, note, where, source, keep }: 
         <div
           ref={scroller}
           className="min-h-0 flex-1 overflow-auto bg-inset font-mono text-label"
-          style={{ lineHeight: `${LH}px` }}
+          // The fixed window already positions the first visible line. Anchoring its spacer moves it a second time.
+          style={{ lineHeight: `${LH}px`, overflowAnchor: wrapped ? undefined : "none" }}
           data-testid="file-code"
           data-wrap={wrapped ? "true" : undefined}
         >
