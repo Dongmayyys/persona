@@ -3,7 +3,7 @@
 // Text files come a page (2 MB) at a time; only the lines on screen are rendered, so big files stay smooth.
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { api, ApiError, enc, errorText, fileDownloadURL, fileThumbURL, isAbort } from "../../../lib/api";
-import { downloadHubFile, isHubApiURL, useSignedURL } from "../../../lib/url-sign";
+import { downloadHubFile, isHubApiURL, signURL, useSignedURL } from "../../../lib/url-sign";
 import { moduleOn, useModuleStates } from "../../../core/module-host";
 import { ModuleFilePreview } from "../../../core/ModuleFilePreview";
 import { dirName, extOf, fileName, joinPath, type FileContent } from "../../../lib/files";
@@ -207,6 +207,11 @@ export function useFileDoc(mid: string, path: string, cwd?: string, paused = fal
       }
       const file = normalizeFile(await readPage());
       if (signal.aborted || !file.revision || (!s.missing && file.revision === s.file.revision)) return;
+      // Keep the old image or PDF mounted until useSignedURL can pick up the new URL synchronously.
+      if ((file.stream || file.truncated) && ["image", "pdf"].includes(viewKind(file))) {
+        const signed = await signURL(inlineSrc(mid, file, cwd, file.revision), { signal });
+        if (signal.aborted || !signed) return;
+      }
       // Stage the same number of pages before swapping. Never combine revisions or shrink to page one.
       const pages = typeof file.text === "string" ? [file.text] : [];
       let last = file;
