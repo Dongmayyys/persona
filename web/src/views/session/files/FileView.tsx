@@ -395,7 +395,8 @@ export function FileView({
   const [editingState, setEditingState] = useState<{ scope: string; open: boolean }>({ scope: fileScope, open: false });
   const editing = !readOnly && editingState.scope === fileScope && editingState.open;
   const doc = useFileDoc(mid, path, cwd, editing);
-  const f = doc.file;
+  // Keep the last revision in the watcher for recreation, not in actions such as Download.
+  const f = doc.missing ? null : doc.file;
   const kind = f ? viewKind(f) : null;
   // Where the file was asked for: a path the conversation gave relative is in its folder.
   const askedAt = !cwd || /^[/~]/.test(path) || WINDOWS_PATH.test(path) ? path : joinPath(cwd, path);
@@ -439,7 +440,7 @@ export function FileView({
 
   // JSON is indented from the whole text: read the rest first (as the app does), up to a cap.
   const cap = kind === "notebook" ? MAX_NOTEBOOK : kind === "html" ? MAX_HTML : MAX_JSON;
-  const wantAll = !doc.missing && (kind === "json" || kind === "notebook" || kind === "html") && doc.next > 0 && (f?.size ?? 0) <= cap;
+  const wantAll = (kind === "json" || kind === "notebook" || kind === "html") && doc.next > 0 && (f?.size ?? 0) <= cap;
   const { all } = doc;
   useEffect(() => {
     if (wantAll) void all(cap).catch(() => {}); // the document exposes change/failure recovery
@@ -465,9 +466,8 @@ export function FileView({
     }
   }, [kind, doc.next, doc.text]);
 
-  const downloadDisabled = !f || doc.missing || doc.changed || saving;
   const download = async () => {
-    if (downloadDisabled) return;
+    if (!f || doc.changed || saving) return;
     // A paged text file goes through file/download too: the pages read here may stop at a cap or a failed page, which
     // would save a truncated copy. Only a node that sends `revision` with stream=1 is known to serve file.chunk (both
     // are newer than paging); an older one would answer 409 node_outdated, so it keeps the Blob of the pages read.
@@ -660,10 +660,10 @@ export function FileView({
       key: "download",
       node:
         // projected core/files.download preview action
-        <IconButton icon="arrowDown" label={downloadLabel} onClick={download} disabled={downloadDisabled} />,
+        <IconButton icon="arrowDown" label={downloadLabel} onClick={download} disabled={!f || saving || doc.changed} />,
       menu: [
         // keeps file download reachable in narrow headers
-        { key: "download", label: downloadLabel, icon: "arrowDown" as const, disabled: downloadDisabled, onSelect: () => void download() },
+        { key: "download", label: downloadLabel, icon: "arrowDown" as const, disabled: !f || saving || doc.changed, onSelect: () => void download() },
       ],
     }] : []),
   ];
