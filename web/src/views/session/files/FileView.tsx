@@ -698,7 +698,7 @@ export function FileView({
   } else if (kind === "directory") {
     body = <FolderList file={f} onOpen={onOpenPath} />;
   } else if (kind === "image" && !(typeof f.text === "string" && mode === "source")) {
-    body = <ImageView key={f.revision} file={f} src={inlineSrc(mid, f, cwd, f.revision)} fallback={/^image\/hei[cf]/.test(f.mime ?? "") || /\.(heic|heif)$/i.test(f.name) ? fileThumbURL(mid, f.path, cwd, 1024) : undefined} />;
+    body = <ImageView file={f} src={inlineSrc(mid, f, cwd, f.revision)} fallback={/^image\/hei[cf]/.test(f.mime ?? "") || /\.(heic|heif)$/i.test(f.name) ? fileThumbURL(mid, f.path, cwd, 1024) : undefined} />;
   } else if (kind === "video" || kind === "audio") {
     body = <MediaView mid={mid} cwd={cwd} requestedPath={path} file={f} kind={kind} />;
   } else if (kind === "pdf") {
