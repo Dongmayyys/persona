@@ -439,11 +439,11 @@ export function FileView({
 
   // JSON is indented from the whole text: read the rest first (as the app does), up to a cap.
   const cap = kind === "notebook" ? MAX_NOTEBOOK : kind === "html" ? MAX_HTML : MAX_JSON;
-  const wantAll = (kind === "json" || kind === "notebook" || kind === "html") && doc.next > 0 && (f?.size ?? 0) <= cap;
+  const wantAll = !doc.missing && (kind === "json" || kind === "notebook" || kind === "html") && doc.next > 0 && (f?.size ?? 0) <= cap;
   const { all } = doc;
   useEffect(() => {
     if (wantAll) void all(cap).catch(() => {}); // the document exposes change/failure recovery
-  }, [wantAll, all, cap]);
+  }, [wantAll, all, cap, f?.revision]); // A live replacement retires the old read even if both versions need more pages.
   const notebook = useMemo(() => {
     if (kind !== "notebook" || doc.next > 0) return null;
     try {
@@ -465,8 +465,9 @@ export function FileView({
     }
   }, [kind, doc.next, doc.text]);
 
+  const downloadDisabled = !f || doc.missing || doc.changed || saving;
   const download = async () => {
-    if (!f || doc.changed || saving) return;
+    if (downloadDisabled) return;
     // A paged text file goes through file/download too: the pages read here may stop at a cap or a failed page, which
     // would save a truncated copy. Only a node that sends `revision` with stream=1 is known to serve file.chunk (both
     // are newer than paging); an older one would answer 409 node_outdated, so it keeps the Blob of the pages read.
@@ -659,10 +660,10 @@ export function FileView({
       key: "download",
       node:
         // projected core/files.download preview action
-        <IconButton icon="arrowDown" label={downloadLabel} onClick={download} disabled={!f || saving || doc.changed} />,
+        <IconButton icon="arrowDown" label={downloadLabel} onClick={download} disabled={downloadDisabled} />,
       menu: [
         // keeps file download reachable in narrow headers
-        { key: "download", label: downloadLabel, icon: "arrowDown" as const, disabled: !f || saving || doc.changed, onSelect: () => void download() },
+        { key: "download", label: downloadLabel, icon: "arrowDown" as const, disabled: downloadDisabled, onSelect: () => void download() },
       ],
     }] : []),
   ];
@@ -703,7 +704,10 @@ export function FileView({
   } else if (kind === "directory") {
     body = <FolderList file={f} onOpen={onOpenPath} />;
   } else if (kind === "image" && !(typeof f.text === "string" && mode === "source")) {
-    body = <ImageView file={f} src={inlineSrc(mid, f, cwd, f.revision)} fallback={/^image\/hei[cf]/.test(f.mime ?? "") || /\.(heic|heif)$/i.test(f.name) ? fileThumbURL(mid, f.path, cwd, 1024) : undefined} />;
+    const fallback = /^image\/hei[cf]/.test(f.mime ?? "") || /\.(heic|heif)$/i.test(f.name)
+      ? fileThumbURL(mid, f.path, cwd, 1024) + (f.revision ? `&revision=${enc(f.revision)}` : "")
+      : undefined;
+    body = <ImageView file={f} src={inlineSrc(mid, f, cwd, f.revision)} fallback={fallback} />;
   } else if (kind === "video" || kind === "audio") {
     body = <MediaView mid={mid} cwd={cwd} requestedPath={path} file={f} kind={kind} />;
   } else if (kind === "pdf") {
@@ -1402,10 +1406,11 @@ function MarkdownView({ doc, file, mid, onOpenPath, comment, jump, keep }: {
 export function ImageView({ file, src: original, fallback }: { file: FileContent; src: string; fallback?: string }) {
   const [dims, setDims] = useState<[number, number] | null>(null);
   const [big, setBig] = useState(false);
-  const [stage, setStage] = useState<"original" | "fallback" | "failed">("original");
+  const [failure, setFailure] = useState<{ original: string; stage: "fallback" | "failed" }>();
+  const stage = failure?.original === original ? failure.stage : "original";
   const src = stage === "fallback" && fallback ? fallback : original;
   const signedSrc = useSignedURL(src);
-  const failed = () => setStage((s) => (s === "original" && fallback ? "fallback" : "failed"));
+  const failed = () => setFailure({ original, stage: stage === "original" && fallback ? "fallback" : "failed" });
   const canvas = useRef<HTMLDivElement>(null);
   const picture = useRef<HTMLImageElement>(null);
   // a trackpad pinch zooms the picture here, not the page (#23169)
