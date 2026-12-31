@@ -966,6 +966,47 @@ else:
             self.assertIsNotNone(found, f"missing host command {command}")
             (directory / command).symlink_to(found)
 
+    def test_cli_web_trusts_only_dispatch_or_main_history_for_signing(self):
+        steps = yaml.load(CLI_WEB_RELEASE.read_text(), Loader=yaml.BaseLoader)["jobs"]["cli-web-build"]["steps"]
+        gate = next(step for step in steps if step.get("name") == "Restrict signed builds to trusted source")
+        checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
+        setup = next(step for step in steps if step.get("id") == "darwin")
+        self.assertLess(steps.index(checkout), steps.index(gate))
+        self.assertLess(steps.index(gate), steps.index(setup))
+        self.assertEqual(checkout["with"]["fetch-depth"], "0")
+        self.assertEqual(gate["env"]["HAS_CERTIFICATE"], "${{ secrets.MAC_CSC_LINK != '' }}")
+        self.assertNotIn("if", gate)
+        self.assertNotIn("continue-on-error", gate)
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(PATH=os.environ["PATH"], HOME=tmp, GIT_CONFIG_NOSYSTEM="1")
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=tmp, env=env, text=True).strip()
+
+            git("init", "-q")
+            for message in ("base", "main"):
+                git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", message)
+            main, base = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^")
+            git("update-ref", "refs/remotes/origin/main", main)
+            git("checkout", "-q", "--detach", base)
+            git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", "side")
+            side = git("rev-parse", "HEAD")
+            for case, head, dispatch, certificate, allowed in (
+                ("exact dispatch outside main", side, side, "true", True),
+                ("ancestor of main", base, main, "true", True),
+                ("divergent source", side, main, "true", False),
+                ("unsigned build", side, main, "false", True),
+                ("missing origin/main", base, main, "true", False),
+            ):
+                with self.subTest(case=case):
+                    git("checkout", "-q", "--detach", head)
+                    if case == "missing origin/main":
+                        git("update-ref", "-d", "refs/remotes/origin/main")
+                    result = subprocess.run([host_bash.bash(), "-c", gate["run"]], cwd=tmp, text=True,
+                                            env={**env, "GITHUB_SHA": dispatch, "HAS_CERTIFICATE": certificate},
+                                            capture_output=True)
+                    self.assertEqual(result.returncode == 0, allowed, result.stderr)
+
     def test_cli_web_signs_before_packaging(self):
         job = yaml.load(CLI_WEB_RELEASE.read_text(), Loader=yaml.BaseLoader)["jobs"]["cli-web-build"]
         self.assertEqual(job.get("environment"), "persona-desktop-release")
