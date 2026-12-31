@@ -46,6 +46,7 @@ jobs:
   cli-web-build:
     name: Build and verify CLI and Web archives
     runs-on: macos-latest
+    environment: persona-desktop-release
     timeout-minutes: 180
     outputs:
       build: ${{ steps.build.outputs.build }}
@@ -65,6 +66,16 @@ jobs:
           ref: ${{ inputs.source_ref }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Restrict signed builds to trusted source
+        env:
+          HAS_CERTIFICATE: ${{ secrets.MAC_CSC_LINK != '' }}
+        run: |
+          set -euo pipefail
+          if [[ "$HAS_CERTIFICATE" == true ]]; then
+            # Environment protection covers the dispatch ref, not an arbitrary checkout input.
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA" || git merge-base --is-ancestor HEAD origin/main
+          fi
 
       - uses: actions/setup-go@v5
         with:
@@ -112,9 +123,37 @@ jobs:
             --bridge "${{ inputs.bridge }}" \
             --out "$RUNNER_TEMP/plan.json"
 
+      - name: Prepare optional Darwin Developer ID signing
+        id: darwin
+        env:
+          MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          PERSONA_SIGNING_KEYCHAIN: ${{ runner.temp }}/persona-cli-release.keychain
+        run: |
+          set -euo pipefail
+          if [[ -z "$MAC_CSC_LINK" && -z "$MAC_CSC_KEY_PASSWORD" ]]; then
+            echo 'Darwin CLI: unsigned (no Developer ID credentials; ad-hoc builds only).' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          test -n "$MAC_CSC_LINK" && test -n "$MAC_CSC_KEY_PASSWORD" || { echo 'Incomplete Darwin signing credentials.' >&2; exit 1; }
+          umask 077
+          packet="$(mktemp "${RUNNER_TEMP}/persona-signing-XXXXXX")"
+          trap 'rm -f "$packet"' EXIT
+          printf '%s' "$MAC_CSC_LINK" | base64 --decode > "$packet"
+          security create-keychain -p "$MAC_CSC_KEY_PASSWORD" "$PERSONA_SIGNING_KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$PERSONA_SIGNING_KEYCHAIN"
+          security unlock-keychain -p "$MAC_CSC_KEY_PASSWORD" "$PERSONA_SIGNING_KEYCHAIN"
+          security import "$packet" -k "$PERSONA_SIGNING_KEYCHAIN" -P "$MAC_CSC_KEY_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$MAC_CSC_KEY_PASSWORD" "$PERSONA_SIGNING_KEYCHAIN" >/dev/null
+          identity="$(security find-identity -v -p codesigning "$PERSONA_SIGNING_KEYCHAIN" | awk -F'"' '/Developer ID Application/{print $2; exit}')"
+          test -n "$identity" || { echo 'Darwin CLI signing blocked: No Developer ID Application signing identity is available.' >&2; exit 1; }
+          printf '%s\n' "$identity" > "${RUNNER_TEMP}/persona-cli-signing-identity"
+          printf 'keychain=%s\n' "$PERSONA_SIGNING_KEYCHAIN" >> "$GITHUB_OUTPUT"
+
       - name: Verify the complete CLI/Web build from the exact source
         env:
           VERSION: ${{ inputs.version }}
+          PERSONA_SIGNING_KEYCHAIN: ${{ steps.darwin.outputs.keychain }}
           NO_DEPLOY: '1'
           PERSONA_RELEASE_PLAN: ${{ runner.temp }}/plan.json
           # The channel follows the version line: a 0.10.1-beta.N input is the beta
@@ -129,6 +168,24 @@ jobs:
           # 4 GB ceiling (exit 134), reproduced locally with Node v24.22.3 (#24594).
           NODE_OPTIONS: '--max-old-space-size=8192'
         run: scripts/release/publish.sh
+
+      - name: Remove temporary signing keychain
+        if: always()
+        run: |
+          keychain="$RUNNER_TEMP/persona-cli-release.keychain"
+          if [[ -f "$keychain" || -f "$keychain-db" ]]; then security delete-keychain "$keychain"; fi
+
+      - name: Check signed downloads before upload, including builds from older refs
+        if: steps.darwin.outputs.keychain != ''
+        run: |
+          set -euo pipefail
+          cd build-publish/bin
+          shasum -a 256 -c SHA256SUMS
+          for archive in *-darwin-*.gz; do
+            gzip -dc "$archive" | cmp - "${archive%.gz}"
+            codesign --verify --strict -R 'anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "${archive%.gz}"
+          done
+          echo 'Darwin CLI: Developer ID signed and verified.' | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Bind the verified downloads and evidence under release/
         run: |

@@ -400,7 +400,12 @@ adhoc_identifiers() {
   done
 }
 # Before anything hashes or packs them.
-adhoc_identifiers "$OUT/bin"
+if [ -n "${PERSONA_SIGNING_KEYCHAIN:-}" ]; then
+  python3 scripts/release/sign_darwin_cli.py "$OUT/bin" --require-team \
+    --identity "$(cat "$RUNNER_TEMP/persona-cli-signing-identity")"
+else
+  adhoc_identifiers "$OUT/bin"
+fi
 cleanup
 python3 scripts/persona_identity.py --render-installer scripts/deploy/install.sh "$OUT/install.sh" "$UPDATE_URL"
 

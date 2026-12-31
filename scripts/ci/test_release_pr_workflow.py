@@ -956,6 +956,58 @@ else:
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), version)
 
+    def test_cli_web_signs_before_packaging(self):
+        job = yaml.load(CLI_WEB_RELEASE.read_text(), Loader=yaml.BaseLoader)["jobs"]["cli-web-build"]
+        self.assertEqual(job.get("environment"), "persona-desktop-release")
+        steps = job["steps"]
+        setup = next(s for s in steps if s.get("id") == "darwin")
+        publish = next(s for s in steps if s.get("run") == "scripts/release/publish.sh")
+        self.assertLess(steps.index(setup), steps.index(publish))
+        for key in ("MAC_CSC_LINK", "MAC_CSC_KEY_PASSWORD"):
+            self.assertEqual(setup["env"][key], "${{ secrets." + key + " }}")
+            self.assertNotIn(key, str(publish))
+        self.assertEqual(publish["env"]["PERSONA_SIGNING_KEYCHAIN"], "${{ steps.darwin.outputs.keychain }}")
+        source = (ROOT / "scripts/release/publish.sh").read_text()
+        hook = source.index("python3 scripts/release/sign_darwin_cli.py")
+        self.assertLess(hook, source.index('gzip -n -9 -c "$bin"'))
+        self.assertLess(hook, source.index('shasum -a 256 *.gz > SHA256SUMS'))
+        self.assertIn("--require-team", source[hook:source.index('gzip -n -9 -c "$bin"')])
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(RUNNER_TEMP=tmp, GITHUB_OUTPUT=tmp + "/outputs", GITHUB_STEP_SUMMARY=tmp + "/summary",
+                       PERSONA_SIGNING_KEYCHAIN=tmp + "/persona-cli-release.keychain", MAC_CSC_LINK="", MAC_CSC_KEY_PASSWORD="")
+            # Never invoke the host keychain, even if the gate regresses.
+            env["PATH"] = tmp
+            for name in ("bash", "tee", "mktemp", "rm", "awk", "base64", "cat"):
+                (Path(tmp) / name).symlink_to(shutil.which(name))
+            security = Path(tmp) / "security"
+            security.write_text("""#!/bin/bash
+if [[ $1 == find-identity ]]; then echo '"Developer ID Application: Test (TEST123456)"'; fi
+""")
+            security.chmod(0o700)
+
+            def run(**values):
+                return subprocess.run([host_bash.bash(), "-c", setup["run"]], env={**env, **values},
+                                      text=True, capture_output=True)
+            unsigned = run()
+            self.assertEqual(unsigned.returncode, 0, unsigned.stderr)
+            self.assertIn("unsigned", unsigned.stdout)
+            self.assertIn("unsigned", Path(env["GITHUB_STEP_SUMMARY"]).read_text())
+            self.assertNotEqual(run(MAC_CSC_LINK="YQ==").returncode, 0)
+            self.assertNotEqual(run(MAC_CSC_KEY_PASSWORD="test").returncode, 0)
+            signed = run(MAC_CSC_LINK="YQ==", MAC_CSC_KEY_PASSWORD="test")
+            self.assertEqual(signed.returncode, 0, signed.stderr)
+            self.assertIn("keychain=" + tmp + "/", Path(env["GITHUB_OUTPUT"]).read_text())
+
+            # Execute the actual hook: a signer failure must not fall through to ad-hoc signing.
+            fragment = source[source.index("# Before anything hashes or packs them."):source.index("\ncleanup\n", hook)]
+            mock = 'set -eu\nOUT=out\nadhoc_identifiers() { echo adhoc; }\npython3() { echo "$*"; return 42; }\n'
+            for keychain, status, expected in (("", 0, "adhoc"), (env["PERSONA_SIGNING_KEYCHAIN"], 42,
+                                                                  "sign_darwin_cli.py out/bin --require-team")):
+                result = subprocess.run([host_bash.bash(), "-c", mock + fragment], text=True, capture_output=True,
+                                        env={**env, "PERSONA_SIGNING_KEYCHAIN": keychain})
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertIn(expected, result.stdout)
+
     def test_cli_web_release_dispatches_a_plan_and_passes_it_to_publish(self):
         workflow = yaml.load(CLI_WEB_RELEASE.read_text(), Loader=yaml.BaseLoader)
         inputs = workflow["on"]["workflow_dispatch"]["inputs"]
