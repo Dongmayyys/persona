@@ -214,6 +214,42 @@ describe("the error an Agent's chat stopped on", () => {
     expect(button(inChat(), "重试")).toBeUndefined();
   });
 
+  it("hides only the current failure while this session reports a live retry", async () => {
+    const { receiveLive, resetLive } = await import("../../lib/live");
+    const retry = { retry_error: "stream reading error: unexpected EOF", retry_attempt: 2 };
+    const push = (session_id: string, live: typeof retry | null) =>
+      act(() => receiveLive({ machine_id: "hub", session_id, live }));
+    const failure = msg("e1", 2, "assistant", `API Error: ${retry.retry_error}`);
+    transcript.items = [failedTurn[0], failure];
+    captured.session = { ...IDLE, state: "working", status: "working" };
+    try {
+      await draw();
+      await waitFor(() => expect(inChat()).not.toBeNull());
+      push("other", retry);
+      expect(inChat()).not.toBeNull();
+      push("c1", { ...retry, retry_attempt: 0 });
+      expect(inChat()).not.toBeNull();
+      push("c1", retry);
+      expect(banner()).toBeNull();
+      expect(inChat()).toBeNull();
+      push("c1", null);
+      expect(inChat()).not.toBeNull();
+      push("c1", retry);
+      transcript.items = [...transcript.items, msg("u2", 3, "user", "Another question")];
+      await draw();
+      expect(inChat()).not.toBeNull();
+      transcript.items = [failedTurn[0], msg("auth", 4, "assistant", "API Error: 401 authentication_error")];
+      await draw();
+      expect(inChat()).not.toBeNull();
+      transcript.items = [failedTurn[0], failure];
+      captured.session = IDLE;
+      await draw();
+      expect(banner()).not.toBeNull();
+    } finally {
+      act(() => resetLive());
+    }
+  });
+
   it("is not a banner while the Agent works", async () => {
     captured.session = { ...IDLE, status: "working" };
     await draw();
@@ -959,6 +995,30 @@ describe("a turn the safeguards refused in a Persona chat", () => {
     await waitFor(() => expect(banner()).not.toBeNull());
     expect(button(banner(), "换个模型")).toBeUndefined();
     expect(button(banner(), "重新发送")).toBeUndefined();
+  });
+
+  it("keeps the composer stopped-turn banner and both refusal notices without duplicating the timeline error (#51638)", async () => {
+    const ts = "2024-04-15T09:03:00Z";
+    refused({ turn_error_kind: "user", state_since: ts, updated_at: ts });
+    transcript.items = [
+      { ...msg("demo-1#0", 1, "user", "Adjust a button"), ts, turn_id: "same" },
+      { ...msg("demo-2#0", 2, "assistant", REFUSED), is_error: true, ts, turn_id: "same" },
+      { id: "demo-3#0", seq: 3, role: "system", kind: "notice", model_refusal: { subtype: "model_refusal_no_fallback" }, ts: "2024-04-15T09:03:01Z", turn_id: "same" },
+      { id: "demo-4#0", seq: 4, role: "system", kind: "notice", model_refusal: { subtype: "model_refusal_no_fallback" }, ts: "2024-04-15T09:03:02Z", turn_id: "same" },
+    ];
+    await draw(true);
+    await waitFor(() => {
+      expect(banner()).not.toBeNull();
+      expect(host.querySelectorAll('[data-testid="refusal-notice"]')).toHaveLength(2);
+    });
+    expect(inChat()).toBeNull();
+    expect(bodies).toHaveLength(0);
+
+    act(() => banner()!.querySelector<HTMLButtonElement>('[aria-label="关闭错误提示"]')!.click());
+    await waitFor(() => expect(banner()).toBeNull());
+    expect(host.querySelectorAll("[data-chat-content] [data-error-notice]")).toHaveLength(1);
+    expect(host.querySelectorAll('[data-testid="refusal-notice"]')).toHaveLength(2);
+    expect(bodies).toHaveLength(0);
   });
 });
 

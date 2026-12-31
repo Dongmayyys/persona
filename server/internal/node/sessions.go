@@ -3,6 +3,7 @@ package node
 import (
 	"cmp"
 	"context"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhierarchy"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -318,7 +319,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 	// Terminal-owned Codex parents were already seen before history was added: over the whole list, before any row goes.
 	n.linkCodexSidesIn(out, pass.rolloutFacts())
 	reparentClaimedAgy(out, agyClaims, agyRuntimeIDs)
-	resolveCodexHierarchy(out)
+	codexhierarchy.ResolveSessions(out)
 	// A conversation that moved between Claude Code and Codex is one row, the session running it now: the sessions it
 	// ran in before are left out (sessionexec/switchflow/move.go).
 	var earlier map[string]bool
@@ -594,7 +595,7 @@ func (n *Node) decorateIn(s *proto.Session, pass *listRound) {
 	}
 	pc, _ := n.ccPlugins.compaction(s.SessionID)
 	n.hooks.ApplyIdleCompaction(s, pc.Started, pc.Pid, pc.ProcStart, ccPluginCompactionTTL, func() { n.ccPlugins.endCompaction(s.SessionID, pc.Pid) }, func() bool { return n.claudeTranscriptOpen(s.SessionID, "", pass) }, processAlive, time.Now())
-	n.processes.ShowMark(markRecords{n}, s) // node-owned recovery marker, and the shipped fallback-card projection (#7824)
+	n.processes.ShowMark(n.recoveryRecords(), s) // node-owned recovery marker, and the shipped fallback-card projection (#7824)
 	n.decorateAssistantExitError(s)
 	if hasState && st.TaskExecution() {
 		classifyTaskTurnFailure(s)

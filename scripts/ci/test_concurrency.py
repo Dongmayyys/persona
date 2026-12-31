@@ -111,9 +111,9 @@ class ConcurrencyTests(unittest.TestCase):
         job = jobs['web']
         self.assertIn('strategy', job)
         strategy = job['strategy']
-        self.assertEqual(int(strategy['max-parallel']), 12)
+        self.assertEqual(int(strategy['max-parallel']), 20)
         self.assertEqual(strategy['fail-fast'], 'false')
-        self.assertEqual(strategy['matrix']['shard'], [f'{i}/12' for i in range(1, 13)])
+        self.assertEqual(strategy['matrix']['shard'], [f'{i}/20' for i in range(1, 21)])
         self.assertEqual(job['env']['PERSONA_WEB_TEST_SHARD'], '${{ matrix.shard }}')
         self.assertEqual(job['env']['PERSONA_WEB_SKIP_BUILD_ON_SHARD'], '1')
 
@@ -136,7 +136,7 @@ class ConcurrencyTests(unittest.TestCase):
             if entry['shard'].startswith('antigravity-'):
                 self.assertLessEqual(int(entry['test_concurrency']), 3)
         server_build = workflow('server-test.yml')['jobs']['build']['strategy']
-        self.assertEqual(int(server_build['max-parallel']), 29)
+        self.assertEqual(int(server_build['max-parallel']), 45)
         self.assertEqual(server_build['fail-fast'], 'false')
 
     def test_core_workflow_saves_cargo_cache_on_main_push_and_dispatch(self):

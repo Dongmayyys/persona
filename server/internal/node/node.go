@@ -59,6 +59,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantmemory "github.com/nwverse/persona/server/internal/node/assistant/memory"
+	"github.com/nwverse/persona/server/internal/node/assistant/tui"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/checkpointrewind"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
@@ -230,6 +231,8 @@ type Node struct {
 	sessionListingPending      atomic.Bool
 	sessionConfigReady         chan struct{} // closed once this connection receives its initial session policy
 	assistantConfigReady       chan struct{} // closed by the first full node.configure
+	tui                        *tui.Owner    // interactive Claude Code bridge and input-journal recovery owner
+	tuiOnce                    sync.Once     // assembles tui on first use, including test-built nodes
 	// Program is what bin is (nodeproto.ProgramPersonad / ProgramPersonaNode), for node.info; "" says nothing.
 	Program string
 	// Edition is the edition bin was built as (nodeproto.EditionFull when nothing says), for node.info.
@@ -373,7 +376,7 @@ type Node struct {
 
 	assistantManagerID atomic.Pointer[string] // nil: unknown; empty: explicitly unowned
 
-	oldCache        map[string]codexhistory.OpaqueEntry // opaque-id hits and misses, bounded by directory stamps and a one-minute TTL
+	opaqueLookup    *codexhistory.OpaqueLookup // private opaque-id ledger: directory stamps, TTL and size bound live in codexhistory
 	takeovers       codexTakeovers
 	claudeTakeovers claude.TakeoverBook[claude.TakeoverPlan]
 	usageWindows    orchestrator.WindowsHolder // subscription rate-limit windows owner (agentexec/usagequota, #2432)
@@ -725,7 +728,6 @@ func New(version string, args ...any) (*Node, error) {
 		}
 	}
 	n.SetUpdater(nil)
-	n.codices.index.logf = n.logf
 	// The write boundary last recorded on this computer, until a fetch succeeds (write_boundary_seed.go): a main
 	// conversation started before the manager answers does not start without it.
 	n.seedWriteBoundaryPolicy()
@@ -969,7 +971,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	go n.sampleMetrics(ctx)
 	go nodeerrors.Run(ctx, n.peer) // its own error reports, to the manager (nodeerrors.Report)
 	go machineops.WatchPorts(ctx, &n.ports, portSources{n}, n.logger.Printf, n.notifySessions)
-	go n.processes.WatchMarks(ctx, markRecords{n})
+	go n.processes.WatchMarks(ctx, n.recoveryRecords(), n.probeRecoveryModel)
 	go n.closeFinishedLoop(ctx) // finished Agents' terminals after their grace period (finished_close.go)
 	go n.localWorkspace().RunWorktreeCacheSweepLoop(ctx)
 	go n.keepProbesFresh(ctx) // a message after a quiet spell finds its launcher's probe fresh (#9097)
@@ -997,7 +999,7 @@ func (n *Node) startState(ctx context.Context, adopted []*nodeassistant.Process)
 		n.state.NoteVisitorProcesses(n.runtimes.runsIn) // of what the runtimes listed before
 		if ok {
 			close(n.stateReady)
-			go n.recoverTUIInputsAfterConfig(ctx)
+			go n.tuiOwner().RecoverAfterConfig(ctx, n.firstPromptParent, n.serveCtx, n.assistantConfigReady)
 		} else {
 			close(n.stateMissed)
 		}
@@ -1008,11 +1010,11 @@ func (n *Node) startState(ctx context.Context, adopted []*nodeassistant.Process)
 			n.state.NoteVisitorProcesses(n.runtimes.runsIn)
 			n.ultraSwitches().StateReloaded() // stored observations read in again; what was seen meanwhile of Persona's sessions written
 			close(n.stateReady)
-			go n.recoverTUIInputsAfterConfig(ctx)
+			go n.tuiOwner().RecoverAfterConfig(ctx, n.firstPromptParent, n.serveCtx, n.assistantConfigReady)
 		}
 	}()
 	go n.retryWorkerReports(ctx)
-	go n.retryTUIInputReports(ctx)
+	go n.tuiOwner().RetryReports(ctx)
 	if n.spool != nil {
 		n.replayed = make(chan struct{})
 		go func() {
@@ -2412,8 +2414,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 					if !syntheticSegment {
 						msgCtx = runtimeextras.WithClientMsgID(msgCtx, opts.ClientMsgID)
 						if p.RecoverOwnerInput && p.MessageSource == nil && opts.OnceID == "" {
-							msgCtx = context.WithValue(msgCtx, tuiOwnerInputKey{}, opts.ClientMsgID)
-							msgCtx = context.WithValue(msgCtx, tuiHubTimeKey{}, p.HubInputAt)
+							msgCtx = tui.WithOwnerInput(msgCtx, opts.ClientMsgID)
+							msgCtx = tui.WithHubTime(msgCtx, p.HubInputAt)
 						}
 					}
 					// The assistant branch returns before sendCompacting, so carry compact_if_full into admitAssistant.
@@ -2907,7 +2909,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "session.seen": // the user saw it in Persona: only a runtime keeping its own unread mark is told (runtimes_calls.go)
 		return ok(nil)
 	case "codex.settings":
-		list, err := n.getCodexSettings()
+		list, err := codexSettingsWire(n.codexHome())
 		return map[string]any{"settings": list}, err
 	case "codex.settings.set":
 		var a struct {
@@ -2917,10 +2919,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := json.Unmarshal(params, &a); err != nil {
 			return nil, err
 		}
-		if err := n.setCodexSetting(a.Key, a.Value); err != nil {
+		if err := codexhome.SetSetting(n.codexHome(), a.Key, a.Value); err != nil {
 			return nil, err
 		}
-		list, err := n.getCodexSettings()
+		list, err := codexSettingsWire(n.codexHome())
 		return map[string]any{"settings": list}, err
 	case "agy.settings":
 		list, err := n.getAgySettings()
@@ -3611,7 +3613,9 @@ func (n *Node) privateChat(id string) focusbox.Client {
 			return n.sessionScope == nil && !n.codexBlocked(id) && rolloutUUID(src.thread) && codexDesktopChat(src)
 		},
 		func() bool { return n.hasSessionContentTaint(id) }).
-		WithHistory(codexHistoryDBPath, readSQLiteJSON).
+		WithHistory(func(home string) string {
+			return codexhistory.HistoryDBPath(home, codexNumberedDBGlob)
+		}, readSQLiteJSON).
 		WithQueue(func() string {
 			if !codexDesktopChat(codexSource{home: src.home, thread: src.thread, path: rolloutPath(src.home, src.thread)}) {
 				return ""

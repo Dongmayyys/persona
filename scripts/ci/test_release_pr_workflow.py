@@ -1152,7 +1152,11 @@ if [[ $1 == find-identity ]]; then echo '"Developer ID Application: Test (TEST12
 
                     stub_bin = root / "stub-bin"
                     stub_bin.mkdir()
-                    self.link_host_tools(stub_bin, "cat", "chmod", "cp", "dirname", "env", "grep", "mkdir", "sh")
+                    (stub_bin / "bash").symlink_to(bash_exe)
+                    for cmd in ("cat", "chmod", "cp", "dirname", "env", "grep", "mkdir", "sh"):
+                        found = shutil.which(cmd)
+                        self.assertIsNotNone(found, f"missing host command {cmd}")
+                        (stub_bin / cmd).symlink_to(found)
                     sdkmanager = stub_bin / "sdkmanager"
                     sdkmanager.write_text(f"#!{bash_exe}\nexit 0\n")
                     sdkmanager.chmod(0o755)
