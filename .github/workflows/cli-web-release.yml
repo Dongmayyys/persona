@@ -159,6 +159,7 @@ jobs:
       - name: Verify the complete CLI/Web build from the exact source
         env:
           VERSION: ${{ inputs.version }}
+          DARWIN_SIGN_ENABLED: ${{ steps.darwin.outputs.keychain != '' }}
           PERSONA_SIGNING_KEYCHAIN: ${{ steps.darwin.outputs.keychain }}
           NO_DEPLOY: '1'
           PERSONA_RELEASE_PLAN: ${{ runner.temp }}/plan.json

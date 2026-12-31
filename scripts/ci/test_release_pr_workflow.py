@@ -1029,6 +1029,7 @@ else:
         for key in ("MAC_CSC_LINK", "MAC_CSC_KEY_PASSWORD"):
             self.assertEqual(setup["env"][key], "${{ secrets." + key + " }}")
             self.assertNotIn(key, str(publish))
+        self.assertEqual(publish["env"]["DARWIN_SIGN_ENABLED"], "${{ steps.darwin.outputs.keychain != '' }}")
         self.assertEqual(publish["env"]["PERSONA_SIGNING_KEYCHAIN"], "${{ steps.darwin.outputs.keychain }}")
         source = (ROOT / "scripts/release/publish.sh").read_text()
         hook = source.index("python3 scripts/release/sign_darwin_cli.py")
@@ -1063,10 +1064,14 @@ if [[ $1 == find-identity ]]; then echo '"Developer ID Application: Test (TEST12
             # Execute the actual hook: a signer failure must not fall through to ad-hoc signing.
             fragment = source[source.index("# Before anything hashes or packs them."):source.index("\ncleanup\n", hook)]
             mock = 'set -eu\nOUT=out\nadhoc_identifiers() { echo adhoc; }\npython3() { echo "$*"; return 42; }\n'
-            for keychain, status, expected in (("", 0, "adhoc"), (env["PERSONA_SIGNING_KEYCHAIN"], 42,
-                                                                  "sign_darwin_cli.py out/bin --require-team")):
+            local = {"PATH": tmp, "PERSONA_SIGNING_KEYCHAIN": "local.keychain"}
+            for settings, status, expected in (
+                (local, 0, "adhoc"),
+                ({**env, "DARWIN_SIGN_ENABLED": "false", "PERSONA_SIGNING_KEYCHAIN": ""}, 0, "adhoc"),
+                ({**env, "DARWIN_SIGN_ENABLED": "true"}, 42, "sign_darwin_cli.py out/bin --require-team"),
+            ):
                 result = subprocess.run([host_bash.bash(), "-c", mock + fragment], text=True, capture_output=True,
-                                        env={**env, "PERSONA_SIGNING_KEYCHAIN": keychain})
+                                        env=settings)
                 self.assertEqual(result.returncode, status, result.stderr)
                 self.assertIn(expected, result.stdout)
 

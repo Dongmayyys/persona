@@ -400,7 +400,9 @@ adhoc_identifiers() {
   done
 }
 # Before anything hashes or packs them.
-if [ -n "${PERSONA_SIGNING_KEYCHAIN:-}" ]; then
+# A local keychain setting alone is not a request to use the CI signing identity.
+if [ "${DARWIN_SIGN_ENABLED:-false}" = true ]; then
+  : "${PERSONA_SIGNING_KEYCHAIN:?missing CI signing keychain}"
   python3 scripts/release/sign_darwin_cli.py "$OUT/bin" --require-team \
     --identity "$(cat "$RUNNER_TEMP/persona-cli-signing-identity")"
 else
