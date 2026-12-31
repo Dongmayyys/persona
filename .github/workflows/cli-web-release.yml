@@ -75,6 +75,12 @@ jobs:
           if [[ "$HAS_CERTIFICATE" == true ]]; then
             # Environment protection covers the dispatch ref, not an arbitrary checkout input.
             test "$(git rev-parse HEAD)" = "$GITHUB_SHA" || git merge-base --is-ancestor HEAD origin/main
+            # Older trusted commits only package ad-hoc binaries. Reject them before importing credentials.
+            if ! grep -Fq 'python3 scripts/release/sign_darwin_cli.py "$OUT/bin" --require-team' scripts/release/publish.sh ||
+               ! grep -Fq -- '--require-team' scripts/release/sign_darwin_cli.py; then
+              echo '::error::This source_ref lacks the Darwin signing hook. Choose a revision with Developer ID packaging.'
+              exit 1
+            fi
           fi
 
       - uses: actions/setup-go@v5
@@ -175,7 +181,7 @@ jobs:
           keychain="$RUNNER_TEMP/persona-cli-release.keychain"
           if [[ -f "$keychain" || -f "$keychain-db" ]]; then security delete-keychain "$keychain"; fi
 
-      - name: Check signed downloads before upload, including builds from older refs
+      - name: Check signed downloads before upload
         if: steps.darwin.outputs.keychain != ''
         run: |
           set -euo pipefail

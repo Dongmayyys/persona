@@ -987,21 +987,33 @@ else:
             for message in ("base", "main"):
                 git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", message)
             main, base = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^")
-            git("update-ref", "refs/remotes/origin/main", main)
             git("checkout", "-q", "--detach", base)
             git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", "side")
             side = git("rev-parse", "HEAD")
+            release = Path(tmp) / "scripts/release"
+            release.mkdir(parents=True)
             for case, head, dispatch, certificate, allowed in (
                 ("exact dispatch outside main", side, side, "true", True),
                 ("ancestor of main", base, main, "true", True),
                 ("divergent source", side, main, "true", False),
                 ("unsigned build", side, main, "false", True),
                 ("missing origin/main", base, main, "true", False),
+                ("old packaging", base, main, "true", False),
+                ("old packaging without certificate", base, main, "false", True),
+                ("old signer", base, main, "true", False),
             ):
                 with self.subTest(case=case):
                     git("checkout", "-q", "--detach", head)
-                    if case == "missing origin/main":
+                    if case != "missing origin/main":
+                        git("update-ref", "refs/remotes/origin/main", main)
+                    else:
                         git("update-ref", "-d", "refs/remotes/origin/main")
+                    for script in ("publish.sh", "sign_darwin_cli.py"):
+                        shutil.copyfile(ROOT / "scripts/release" / script, release / script)
+                    if case.startswith("old packaging"):
+                        (release / "publish.sh").write_text('adhoc_identifiers "$OUT/bin"\n')
+                    if case == "old signer":
+                        (release / "sign_darwin_cli.py").write_text('parser.add_argument("--identity")\n')
                     result = subprocess.run([host_bash.bash(), "-c", gate["run"]], cwd=tmp, text=True,
                                             env={**env, "GITHUB_SHA": dispatch, "HAS_CERTIFICATE": certificate},
                                             capture_output=True)
