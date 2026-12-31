@@ -956,6 +956,16 @@ else:
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), version)
 
+    def link_host_tools(self, directory, *commands):
+        # A restricted PATH must use Git Bash on Windows, never the WSL launcher.
+        bash = host_bash.bash_path()
+        self.assertIsNotNone(bash, "missing host bash")
+        (directory / "bash").symlink_to(bash)
+        for command in commands:
+            found = shutil.which(command)
+            self.assertIsNotNone(found, f"missing host command {command}")
+            (directory / command).symlink_to(found)
+
     def test_cli_web_signs_before_packaging(self):
         job = yaml.load(CLI_WEB_RELEASE.read_text(), Loader=yaml.BaseLoader)["jobs"]["cli-web-build"]
         self.assertEqual(job.get("environment"), "persona-desktop-release")
@@ -977,8 +987,7 @@ else:
                        PERSONA_SIGNING_KEYCHAIN=tmp + "/persona-cli-release.keychain", MAC_CSC_LINK="", MAC_CSC_KEY_PASSWORD="")
             # Never invoke the host keychain, even if the gate regresses.
             env["PATH"] = tmp
-            for name in ("bash", "tee", "mktemp", "rm", "awk", "base64", "cat"):
-                (Path(tmp) / name).symlink_to(shutil.which(name))
+            self.link_host_tools(Path(tmp), "tee", "mktemp", "rm", "awk", "base64", "cat")
             security = Path(tmp) / "security"
             security.write_text("""#!/bin/bash
 if [[ $1 == find-identity ]]; then echo '"Developer ID Application: Test (TEST123456)"'; fi
@@ -1143,10 +1152,7 @@ if [[ $1 == find-identity ]]; then echo '"Developer ID Application: Test (TEST12
 
                     stub_bin = root / "stub-bin"
                     stub_bin.mkdir()
-                    for cmd in ("bash", "cat", "chmod", "cp", "dirname", "env", "grep", "mkdir", "sh"):
-                        found = shutil.which(cmd)
-                        self.assertIsNotNone(found, f"missing host command {cmd}")
-                        (stub_bin / cmd).symlink_to(found)
+                    self.link_host_tools(stub_bin, "cat", "chmod", "cp", "dirname", "env", "grep", "mkdir", "sh")
                     sdkmanager = stub_bin / "sdkmanager"
                     sdkmanager.write_text(f"#!{bash_exe}\nexit 0\n")
                     sdkmanager.chmod(0o755)
