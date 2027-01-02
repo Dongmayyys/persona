@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -70,8 +71,8 @@ func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, s
 	if slug == "" {
 		return "", nil
 	}
-	var delivered []proto.AssistantEntry
-	defer func() { s.journalMemory(ctx, session, "leader", "leader_project", delivered, slug) }()
+	delivered, rendered := []proto.AssistantEntry(nil), map[string]int(nil)
+	defer func() { s.journalMemory(ctx, session, "leader", "leader_project", delivered, rendered, slug) }()
 	f := assembleFor{}
 	s.checkMemoryApplicability(ctx, &f, session, "leader", slug)
 	b := s.turnExtensionMemoryBatch(ctx)
@@ -85,7 +86,7 @@ func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, s
 	}
 	blocks := s.projectExtensionContext(ctx, []string{slug})[slug]
 	visible := s.nonSensitiveExtensionEntries(ctx, session, b, f)
-	entries, delivered = memoryapp.LeaderProjectEntries(slug, name, f.MemoryLang, leaderProjectMemoryMax, blocks, visible, checkDedup, normalizeMemoryLine, tail)
+	entries, delivered, rendered = memoryapp.LeaderProjectEntries(slug, name, f.MemoryLang, leaderProjectMemoryMax, blocks, visible, checkDedup, normalizeMemoryLine, tail)
 	return name, entries
 }
 
@@ -174,15 +175,15 @@ func (s *Service) visibleLedgerUserDecisions(ctx context.Context, machine, sessi
 	}
 	now := time.Now().UTC()
 	todosLoaded := false
-	lookupTodo := func(id string) (Todo, bool) {
+	lookupTodo := func(id string) (todobook.Todo, bool) {
 		if id == "" {
-			return Todo{}, false
+			return todobook.Todo{}, false
 		}
 		if !todosLoaded && s.todoDB() != nil {
 			todosLoaded = true
 			_ = s.ensureTodosLoaded(ctx)
 		}
-		return s.todoNow(id)
+		return s.book().Now(id)
 	}
 	var scoped []proto.AssistantEntry
 	for _, e := range raw {
@@ -190,7 +191,7 @@ func (s *Service) visibleLedgerUserDecisions(ctx context.Context, machine, sessi
 			continue
 		}
 		todoID := entryTodoID(e)
-		var todo Todo
+		var todo todobook.Todo
 		var hasTodo bool
 		if todoID != "" {
 			todo, hasTodo = lookupTodo(todoID)

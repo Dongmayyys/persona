@@ -77,6 +77,7 @@ import persona.core.contracts.api.DraftKey
 import persona.core.contracts.api.ChatComposerService
 import persona.core.designsystem.row
 import persona.core.domain.ConversationTitle
+import persona.core.domain.sort.isBackgroundOnly
 import persona.core.domain.sort.isForegroundWorking
 import persona.feature.chat.ChatComposerState
 import persona.feature.chat.ChatDraftEditor
@@ -2742,9 +2743,12 @@ internal fun AssistantDrawer(
     val shadeConversations = shadedPlace == null || shadedPlace == AssistantSidebarShade.Conversation
     // "All chats" opens the rest of the conversations in place: this app has no all-conversations page.
     var showAllChats by rememberSaveable { mutableStateOf(false) }
+    val sidebarPlacement = rememberConversationShell().sidebar
     // Direction badges are retired (#44826); keep the placement binding read until the cross-client placement ID retires.
-    val showDirectionBadges = rememberConversationShell().sidebar
+    val showDirectionBadges = sidebarPlacement
         .pinned(SecondaryAction.ConversationDirectionMark) && false
+    // The same placement Web reads (#50400): what opened an automatic chat stays off its row unless the user shows it.
+    val showOriginMarks = sidebarPlacement.pinned(SecondaryAction.ConversationOriginMark)
     // Recent folds on its own too (#6228): the choice is kept on this device across cold starts (the web's
     // localStorage, iOS's @StoredValue), not just configuration changes.
     val foldContext = androidx.compose.ui.platform.LocalContext.current
@@ -2901,7 +2905,7 @@ internal fun AssistantDrawer(
             AssistantDrawerOrdinaryRow(
                 session, groupPosition, reserveSlot, isPinned, displayedGroupTag,
                 groups, active, shadedPlace, merged != null, shadeConversations, narrowDrawer,
-                canEditGroups, groupDefinitions, resolvedGroupActions, resources, showDirectionBadges,
+                canEditGroups, groupDefinitions, resolvedGroupActions, resources, showDirectionBadges, showOriginMarks,
                 onOpen, onOpenTodo, onOpenAgent, onEnd, onCopy, onArchive, onDelete, canDelete,
                 onRename, onEditTags, onDiagnostics, onPin, onArrange,
                 { groupEditor = ConversationGroupEditorTarget.New(it) }, { moveToGroupChat = it },
@@ -2957,14 +2961,14 @@ internal fun AssistantDrawer(
                 }
                 arrangeDrawerItems(
                     groups, controller, drag, writesScope, narrowDrawer, active, shadedPlace, merged != null,
-                    shadeConversations, resources, groupedArrange, partitionedArrange, arrangedForDrag,
+                    shadeConversations, showOriginMarks, resources, groupedArrange, partitionedArrange, arrangedForDrag,
                     draggablePinned, pinnedHasDisclosure, onOpen, onOpenAgent, onOpenTodo, onEnd, onCopy,
                     onArchive, onDelete, canDelete, onRename, onEditTags, onDiagnostics, onPin, ordinaryRow,
                 )
             } else if (found != null) {
                 foundDrawerItems(
                     found, groups, narrowDrawer, active, shadedPlace, merged != null, shadeConversations,
-                    canEditGroups, groupDefinitions, resolvedGroupActions, showDirectionBadges, mainRow,
+                    canEditGroups, groupDefinitions, resolvedGroupActions, showDirectionBadges, showOriginMarks, mainRow,
                     onOpen, onOpenAgent, onEnd, onCopy, onArchive, onDelete, canDelete, onRename,
                     onEditTags, onDiagnostics, onPin, onArrange,
                     { groupEditor = ConversationGroupEditorTarget.New(it) }, { moveToGroupChat = it },
@@ -2972,7 +2976,7 @@ internal fun AssistantDrawer(
             } else {
                 standardDrawerChatItems(
                     groups, allChats, query, activeTag, narrowDrawer, active, shadedPlace, merged != null,
-                    shadeConversations, resources, sectionFolds, directionsMaxVisible, directionsOverflowExpanded,
+                    shadeConversations, showOriginMarks, resources, sectionFolds, directionsMaxVisible, directionsOverflowExpanded,
                     { directionsOverflowExpanded = !directionsOverflowExpanded }, tagGroupsFoldState,
                     canEditGroups, pinnedHasDisclosure, recentOpen, recentHasDisclosure,
                     othersHaveDisclosure, {
@@ -3076,6 +3080,7 @@ private fun AssistantDrawerOrdinaryRow(
     resolvedGroupActions: SidebarGroupActions?,
     resources: android.content.res.Resources,
     showDirectionBadges: Boolean,
+    showOriginMarks: Boolean,
     onOpen: (SessionKey) -> Unit,
     onOpenTodo: ((String) -> Unit)?,
     onOpenAgent: ((SessionKey) -> Unit)?,
@@ -3145,7 +3150,8 @@ private fun AssistantDrawerOrdinaryRow(
             compact = narrowDrawer, disclosure = disclosure,
             working = isLeader && groups.counts[session.sessionId]?.running == true,
             reserveLeadingSlot = narrowDrawer && reserveSlot,
-            showDirectionMark = false && showDirectionBadges)
+            showDirectionMark = false && showDirectionBadges,
+            showOriginMark = showOriginMarks)
     }
 }
 
@@ -3159,6 +3165,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.standardDrawerChatIte
     shadedPlace: String?,
     merged: Boolean,
     shadeConversations: Boolean,
+    showOriginMarks: Boolean,
     resources: android.content.res.Resources,
     sectionFolds: SidebarSectionFoldStates,
     directionsMaxVisible: Int,
@@ -3198,7 +3205,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.standardDrawerChatIte
     // The leader conversations ("Directions", #4331), under their names, each saying what it has open.
     directionSidebarSection(
         groups = groups, narrowDrawer = narrowDrawer, active = active, shadedPlace = shadedPlace,
-        merged = merged, shadeConversations = shadeConversations, resources = resources,
+        merged = merged, shadeConversations = shadeConversations, showOriginMarks = showOriginMarks, resources = resources,
         keyPrefix = "direction-", headerKey = "directions-header", headingTestTag = "sidebar-directions-heading",
         sectionOpen = sectionFolds.directions.open, onToggleSection = sectionFolds.directions.toggle,
         maxVisible = directionsMaxVisible, overflowExpanded = directionsOverflowExpanded,
@@ -3332,6 +3339,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.arrangeDrawerItems(
     shadedPlace: String?,
     merged: Boolean,
     shadeConversations: Boolean,
+    showOriginMarks: Boolean,
     resources: android.content.res.Resources,
     groupedArrange: Boolean,
     partitionedArrange: persona.core.domain.GroupedConversations<Session>?,
@@ -3355,7 +3363,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.arrangeDrawerItems(
     val activityIds = groups.others.map { it.sessionId }
     directionSidebarSection(
         groups = groups, narrowDrawer = narrowDrawer, active = active, shadedPlace = shadedPlace,
-        merged = merged, shadeConversations = shadeConversations, resources = resources,
+        merged = merged, shadeConversations = shadeConversations, showOriginMarks = showOriginMarks, resources = resources,
         keyPrefix = "arrange-direction-", headerKey = "arrange-directions-header", headingTestTag = null,
         onOpen = { controller.done(); onOpen(it) },
         onOpenAgent = onOpenAgent?.let { open -> { key -> controller.done(); open(key) } },
@@ -3492,6 +3500,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.foundDrawerItems(
     groupDefinitions: List<persona.core.contracts.api.ConversationGroup>,
     resolvedGroupActions: SidebarGroupActions?,
     showDirectionBadges: Boolean,
+    showOriginMarks: Boolean,
     mainRow: @Composable () -> Unit,
     onOpen: (SessionKey) -> Unit,
     onOpenAgent: ((SessionKey) -> Unit)?,
@@ -3564,7 +3573,8 @@ private fun androidx.compose.foundation.lazy.LazyListScope.foundDrawerItems(
             showState = external == null,
             said = row.hit?.takeIf { external == null }?.let(::markedSnippet),
             compact = narrowDrawer,
-            showDirectionMark = false && showDirectionBadges)
+            showDirectionMark = false && showDirectionBadges,
+            showOriginMark = showOriginMarks)
     }
     if (rows.isEmpty() && !showFoundMain) item {
         JEmptyState(stringResource(R.string.assistant_no_match), stringResource(R.string.assistant_no_match_detail))
@@ -3578,6 +3588,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.directionSidebarSecti
     shadedPlace: String?,
     merged: Boolean,
     shadeConversations: Boolean,
+    showOriginMarks: Boolean,
     resources: android.content.res.Resources,
     keyPrefix: String,
     headerKey: String,
@@ -3685,7 +3696,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.directionSidebarSecti
                 working = groups.counts[session.sessionId]?.running == true,
                 named = groups.names[session.sessionId], disclosure = disclosure,
                 menuEnabled = external == null, showState = external == null,
-                compact = narrowDrawer, reserveLeadingSlot = narrowDrawer,
+                compact = narrowDrawer, reserveLeadingSlot = narrowDrawer, showOriginMark = showOriginMarks,
             )
         }
     }
@@ -3947,6 +3958,8 @@ internal fun ConversationRow(
     reserveLeadingSlot: Boolean = false,
     /** Retired inline direction badge flag (#44826); always false so no direction badge renders. */
     showDirectionMark: Boolean = false,
+    /** False where the sidebar's placement hides what opened an automatic chat; no channel mark takes its place. */
+    showOriginMark: Boolean = true,
     displayedGroupTag: String? = null,
     swipeOverride: SwipeAction? = null,
     useSwipeOverride: Boolean = false,
@@ -3958,8 +3971,9 @@ internal fun ConversationRow(
     val opener = ConversationOpener.of(session, origin)
     val channels = LocalChannels.current
     val channel = remember(session.channels, channels) { ChannelSources.latest(session.channels, channels) }
-    val sourceMark: (@Composable () -> Unit)? = source?.let { s -> { ConversationOriginMark(s, opener) } }
-        ?: channel?.let { c -> { JChannelMark(c, size = MarkSize.Inline) } }
+    val sourceMark: (@Composable () -> Unit)? = if (source != null) {
+        if (showOriginMark) ({ ConversationOriginMark(source, opener) }) else null
+    } else channel?.let { c -> { JChannelMark(c, size = MarkSize.Inline) } }
     val archivedLabel = if (session.archived) stringResource(R.string.assistant_archived) else null
     val accessory: (@Composable () -> Unit)? = if (sourceMark == null && archivedLabel == null && !showDirectionMark) null else {
         {
@@ -3972,10 +3986,12 @@ internal fun ConversationRow(
     }
     // [named]: a direction's name, shown instead of its leader conversation's title
     val title = named ?: session.conversationTitle(conversationWords())
-    // One activity mark for the whole row (#6230): an own needs-you / unread / working turn still wins; otherwise a lead
-    // with anything running under it (the tree's `running`, an Agent at work, #6626) spins.
+    // Scheme A (#51729): preserve NeedsYou > Unread > Foreground Working > Background Running > Background Waiting > Error > Idle.
     val ownStatus = session.conversationStatus()
-    val leadActive = working && ownStatus != Status.NeedsYou && ownStatus != Status.Unread && ownStatus != Status.Working
+    val backgroundOnly = session.isBackgroundOnly()
+    val rowMark = compactConversationMark(session, ownStatus, working, showState)
+    val rowMarkKind = rowMark.kind
+    val leadActive = rowMarkKind != SidebarRowMarkKind.StatusDot
     // A hub title's day and kind ("1101 | Fix | ") in the quiet ink across every style, so the topic is what the eye finds.
     val dated = ConversationTitle.parse(title)
     val resources = androidx.compose.ui.platform.LocalResources.current
@@ -3985,7 +4001,6 @@ internal fun ConversationRow(
     val deliveryHint = if (said == null) assistantDeliveryHint(session) else null
     val openMenu: (() -> Unit)? = if (!session.unlisted && menuEnabled) ({ menu = true }) else null
     if (compact) {
-        val dotStatus = compactConversationDotStatus(ownStatus, working, showState)
         val emphasized = selected || (showState && (ownStatus == Status.Unread || ownStatus == Status.NeedsYou))
         val muted = showState && ownStatus == Status.Offline
         SidebarCompactConversationRow(
@@ -3994,7 +4009,8 @@ internal fun ConversationRow(
                 displayedGroupTag = displayedGroupTag,
                 titleLead = dated?.head,
                 titleTopic = dated?.topic ?: title,
-                dotStatus = dotStatus,
+                dotStatus = rowMark.status,
+                markKind = rowMarkKind,
                 emphasized = emphasized,
                 muted = muted,
                 selected = selected,
@@ -4013,14 +4029,28 @@ internal fun ConversationRow(
         )
     } else if (LocalHomeDrawer.current) JSwipeActions(modifier, end = swipe) {
         Column {
-            JSidebarHistoryRow(dated?.topic ?: title, ownStatus, selected, onOpen, openMenu,
-                stringResource(R.string.assistant_conversation_actions), hint = if (said == null) deliveryHint ?: counts?.combined else null, hintMark = said,
-                titleAccessory = accessory, titleLead = dated?.head, trailingAccessory = disclosure, working = leadActive)
+            JSidebarHistoryRow(
+                dated?.topic ?: title,
+                if (showState) ownStatus else Status.Idle,
+                selected,
+                onOpen,
+                openMenu,
+                stringResource(R.string.assistant_conversation_actions),
+                hint = if (said == null) deliveryHint ?: counts?.combined else null,
+                hintMark = said,
+                titleAccessory = accessory,
+                titleLead = dated?.head,
+                trailingAccessory = disclosure,
+                working = working,
+                backgroundOnly = showState && backgroundOnly,
+                backgroundWaiting = showState && session.backgroundWaiting,
+            )
             ConversationTagLabels(session, Modifier.padding(horizontal = Tokens.Space.l).padding(bottom = Tokens.Space.xs), displayedGroupTag)
         }
     } else JSwipeActions(modifier, end = swipe) { JGroupItem(position) {
         val selectedIconTint = if (PersonaTheme.style == AppStyle.Brief) PersonaTheme.palette.ink else PersonaTheme.palette.accent
         val selectedSemantics = if (selected) Modifier.semantics(mergeDescendants = true) { this.selected = true } else Modifier
+        val (statusText, statusColor) = sidebarRowStatusLabel(ownStatus, rowMarkKind)
         Column(Modifier.selectedRow(selected, includeSemantics = false)) {
             // The time goes on the line under the title, with the state: beside the title it left the title two or three
             // characters in the wide window's 300dp list (2026-11-02), and a narrow drawer cut it short too.
@@ -4029,7 +4059,12 @@ internal fun ConversationRow(
                 subtitle = if (said == null) deliveryHint ?: session.lastText?.takeIf { it.isNotBlank() } else null,
                 subtitleMark = said,
                 leading = {
-                    if (leadActive) JSpinner(Modifier.size(Tokens.Size.iconXS), color = PersonaTheme.palette.accent, stroke = SpinnerTokens.compactStroke)
+                    if (leadActive) JSpinner(
+                        Modifier.size(Tokens.Size.iconXS),
+                        color = PersonaTheme.palette.working.dot,
+                        stroke = SpinnerTokens.compactStroke,
+                        markKind = rowMarkKind,
+                    )
                     else JIcon(PhIcons.ChatCircle, null,
                         selected = selected, tint = if (selected) selectedIconTint else PersonaTheme.palette.ink2)
                 },
@@ -4041,7 +4076,7 @@ internal fun ConversationRow(
             // Under the title, not the icon: a fixed 16dp put it under the icon in glass and board and past it in brief.
             Row(Modifier.padding(start = rowTitleStart, end = rowPadding, bottom = 10.dp.dense),
                 horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s), verticalAlignment = Alignment.CenterVertically) {
-                if (showState) StatusLabel(ownStatus)
+                if (showState) StatusLabel(ownStatus, text = statusText, color = statusColor)
                 counts?.combined?.let { Text(it, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink3, maxLines = 1) }
                 historyTime(session.updated, resources)?.let { time ->
                     Text(time, Modifier.weight(1f), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink3,
@@ -4163,11 +4198,20 @@ internal fun conversationActions(
  * diagnostics, and can end the session while it runs.
  */
 @Composable
-private fun MainConversationRow(main: Session?, selected: Boolean, hasMain: Boolean, onMain: () -> Unit, onEnd: (() -> Unit)?, onCopy: () -> Unit,
+internal fun MainConversationRow(main: Session?, selected: Boolean, hasMain: Boolean, onMain: () -> Unit, onEnd: (() -> Unit)?, onCopy: () -> Unit,
     onEditTags: (() -> Unit)? = null, onDiagnostics: (() -> Unit)? = null, said: AnnotatedString? = null,
 ) {
     var menu by remember { mutableStateOf(false) }
     val status = main?.conversationStatus()
+    val markKind = if (main != null && status != null) {
+        resolveSidebarRowMarkKind(
+            status = status,
+            backgroundOnly = main.isBackgroundOnly(),
+            backgroundWaiting = main.backgroundWaiting,
+        )
+    } else {
+        SidebarRowMarkKind.StatusDot
+    }
     val pending = main?.pendingInteractions ?: 0
     val title = stringResource(R.string.assistant_main_conversation)
     Column {
@@ -4179,8 +4223,12 @@ private fun MainConversationRow(main: Session?, selected: Boolean, hasMain: Bool
                 Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s), verticalAlignment = Alignment.CenterVertically) {
                     if (pending > 0) {
                         JBadge(pending)
-                    } else if (status != null && (status == Status.Working || status == Status.NeedsYou || status == Status.Unread)) {
-                        StatusLabel(status)
+                    } else if (status != null && (status == Status.Working || status == Status.NeedsYou || status == Status.Unread || markKind != SidebarRowMarkKind.StatusDot)) {
+                        val (statusText, statusColor) = sidebarRowStatusLabel(status, markKind)
+                        if (markKind != SidebarRowMarkKind.StatusDot) {
+                            JSidebarStatusMark(status = status, kind = markKind, dotSize = Tokens.Size.dotS, iconSize = Tokens.Size.markS)
+                        }
+                        StatusLabel(status, text = statusText, color = statusColor)
                     }
                     if (main != null) JIconButton(PhIcons.DotsThree, stringResource(R.string.assistant_conversation_actions), { menu = true })
                 }

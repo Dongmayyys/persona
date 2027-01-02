@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -17,7 +18,7 @@ import (
 func TestCodexNonDefaultHeadlessSourceIsNotAnAgent(t *testing.T) {
 	n := remoteTestNode(t)
 	home := t.TempDir()
-	id := n.registerCodex(home, remoteRaw, "")
+	id := n.codexPool.Register(home, remoteRaw, "")
 	if id == remoteRaw {
 		t.Fatal("test must use a non-default home")
 	}
@@ -55,7 +56,7 @@ func TestCodexExecRunsAreNotListed(t *testing.T) {
 		if err := os.WriteFile(p, []byte(`{"type":"session_meta","payload":`+c.meta+"}\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		n.registerCodex(home, c.id, p)
+		n.codexPool.Register(home, c.id, p)
 	}
 	listed := map[string]bool{}
 	for _, s := range n.codexSessions(map[string]bool{}) {
@@ -77,7 +78,7 @@ func TestCodexExecRunOnAnAppServerIsListed(t *testing.T) {
 	if err := os.WriteFile(p, []byte(`{"type":"session_meta","payload":{"originator":"codex_exec","source":"exec"}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	id := n.registerCodex(home, remoteRaw, p)
+	id := n.codexPool.Register(home, remoteRaw, p)
 	for _, s := range n.codexSessions(map[string]bool{}) {
 		if s.SessionID == id {
 			if s.SourceKind != "codex_app_server" {
@@ -117,7 +118,7 @@ func TestCodexSubagentRolloutsRetainTheirRelationships(t *testing.T) {
 		if err := os.WriteFile(p, []byte(`{"type":"session_meta","payload":`+c.meta+"}\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		n.registerCodex(home, c.id, p)
+		n.codexPool.Register(home, c.id, p)
 	}
 	listed := map[string]bool{}
 	for _, s := range n.codexSessions(map[string]bool{}) {
@@ -139,7 +140,7 @@ func TestCodexSubagentOnAnAppServerIsListed(t *testing.T) {
 	if err := os.WriteFile(p, []byte(`{"type":"session_meta","payload":{"originator":"codex-tui","thread_source":"subagent","source":{"subagent":{"thread_spawn":{"parent_thread_id":"x"}}}}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	id := n.registerCodex(home, remoteRaw, p)
+	id := n.codexPool.Register(home, remoteRaw, p)
 	for _, s := range n.codexSessions(map[string]bool{}) {
 		if s.SessionID == id {
 			return
@@ -156,7 +157,7 @@ func TestCodexAssistantAtRestIsListed(t *testing.T) {
 		t.Fatal(err)
 	}
 	cwd := identity.AssistantDir(n.home)
-	long := time.Now().Add(-2 * offlineWindow)
+	long := time.Now().Add(-2 * sessionexec.OfflineWindow)
 	ids := map[string]struct {
 		cwd   string
 		at    time.Time
@@ -185,7 +186,7 @@ func TestCodexAssistantAtRestIsListed(t *testing.T) {
 	n.setKept(kept)
 
 	count := 0
-	for _, s := range n.sessionList(context.Background(), false) {
+	for _, s := range n.listing().List(context.Background(), false) {
 		if s.SessionID == "0e000000-0000-4000-8000-0000000000d1" {
 			count++
 			if s.Capabilities == nil || s.Capabilities.StopCause != proto.StopRestart || n.assistantExecution(t.Context(), s.SessionID).StopCause != proto.StopRestart {
@@ -197,7 +198,7 @@ func TestCodexAssistantAtRestIsListed(t *testing.T) {
 		t.Fatalf("resting conversation is on the list %d times", count)
 	}
 
-	rows := n.codexAssistantsAtRestIn(map[string]bool{}, nil)
+	rows := (codexCLI{plainCLI{n}}).CodexAssistantsAtRestIn(map[string]bool{}, nil)
 	got := map[string]proto.Session{}
 	for _, s := range rows {
 		got[s.SessionID] = s
@@ -214,7 +215,7 @@ func TestCodexAssistantAtRestIsListed(t *testing.T) {
 			t.Errorf("%s is not a sendable resting row: %+v", id, s)
 		}
 	}
-	if rows = n.codexAssistantsAtRestIn(map[string]bool{"0e000000-0000-4000-8000-0000000000d1": true}, nil); len(rows) != 1 {
+	if rows = (codexCLI{plainCLI{n}}).CodexAssistantsAtRestIn(map[string]bool{"0e000000-0000-4000-8000-0000000000d1": true}, nil); len(rows) != 1 {
 		t.Fatalf("a row already listed came again: %+v", rows)
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -18,15 +17,16 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
-	"github.com/nwverse/persona/server/internal/assistant/conversation/relay/relaytest"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/startdefaults"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -105,11 +105,8 @@ func ownerPolicy(t *testing.T, s *Service, id string) string {
 	return policy
 }
 
-// hubSent is the hub's notice of how the owner's message to conversation id went (session.assistant_sent), naming no
-// message: one sent without a client_msg_id, or an older hub's notice.
-func hubSent(s *Service, id, outcome string) {
-	hubSentID(s, id, "", outcome)
-}
+// hubSent is the hub's notice of how the owner's message to conversation id went (session.assistant_sent).
+func hubSent(s *Service, id, outcome string) { hubSentID(s, id, "", outcome) }
 
 // hubSentID is the hub's notice of how the owner's message msg (its client_msg_id) to conversation id went.
 func hubSentID(s *Service, id, msg, outcome string) {
@@ -654,13 +651,13 @@ func sentTextsTo(f *fakeHub, sessionID string) []string {
 type ownerStyleMemLedgerStore struct {
 	*inboxMemStore
 	mu    sync.Mutex
-	rows  []db.SentAsUser
+	rows  []connectorwire.SentAsUser
 	fail  bool
 	delay time.Duration
 	reads atomic.Int32
 }
 
-func (st *ownerStyleMemLedgerStore) SentAsUsersForArchive(ctx context.Context, conn string, since, until time.Time) ([]db.SentAsUser, error) {
+func (st *ownerStyleMemLedgerStore) SentAsUsersForArchive(ctx context.Context, conn string, since, until time.Time) ([]connectorwire.SentAsUser, error) {
 	st.reads.Add(1)
 	st.mu.Lock()
 	delay := st.delay
@@ -677,7 +674,7 @@ func (st *ownerStyleMemLedgerStore) SentAsUsersForArchive(ctx context.Context, c
 	if fail {
 		return nil, errors.New("sent_as_user ledger unavailable")
 	}
-	var out []db.SentAsUser
+	var out []connectorwire.SentAsUser
 	for _, r := range rows {
 		if r.Connector == conn && !r.At.Before(since) && r.At.Before(until) {
 			out = append(out, r)
@@ -686,7 +683,7 @@ func (st *ownerStyleMemLedgerStore) SentAsUsersForArchive(ctx context.Context, c
 	return out, nil
 }
 
-func (st *ownerStyleMemLedgerStore) addSent(rows ...db.SentAsUser) {
+func (st *ownerStyleMemLedgerStore) addSent(rows ...connectorwire.SentAsUser) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.rows = append(st.rows, rows...)
@@ -802,7 +799,7 @@ func (d *dispatchPolicyHarness) send(t *testing.T, from, to, args string) string
 	return res.Content[0].Text
 }
 
-// relayCount counts the PutSetting calls on relayKey of a newCountingRelayStore, and reads its serialized size.
+// relayCount counts the PutSetting calls on relayStateKey of a newCountingRelayStore, and reads its serialized size.
 type relayCount struct {
 	mem        *memStore
 	cntMu      sync.Mutex
@@ -812,7 +809,7 @@ type relayCount struct {
 func newCountingRelayStore() (*memOver, *relayCount) {
 	c := &relayCount{mem: &memStore{}}
 	return &memOver{memStore: c.mem, putSetting: func(ctx context.Context, key string, v any) error {
-		if key == relayKey {
+		if key == relayStateKey {
 			c.cntMu.Lock()
 			c.relayWrite++
 			c.cntMu.Unlock()
@@ -828,7 +825,7 @@ func (c *relayCount) writes() int {
 }
 
 func (c *relayCount) raw() []byte {
-	stored, _ := c.mem.Raw(relayKey)
+	stored, _ := c.mem.Raw(relayStateKey)
 	return slices.Clone(stored)
 }
 
@@ -887,35 +884,28 @@ func triesOf(f *fakeHub, ids *[]string) []string {
 	return append([]string(nil), (*ids)...)
 }
 
-func (s *Service) deliverRelay(ctx context.Context, machine, to string, msg relayMsg) error {
+func (s *Service) deliverRelay(ctx context.Context, machine, to string, msg relay.Message) error {
 	return s.tryDirectRelay(ctx, machine, to, &msg)
 }
 
-// queueIn is what waits for to in q itself, setQueueIn has queue wait there, and queuesIn are the queues with what m has.
-func queueIn(q relay.Lines[relayMsg], to string) []relayMsg            { return relaytest.Queue(q, to) }
-func setQueueIn(q *relay.Lines[relayMsg], to string, queue []relayMsg) { relaytest.Set(q, to, queue) }
-func queuesIn(m map[string][]relayMsg) relay.Lines[relayMsg]           { return relaytest.Lines(m) }
-
 func drainingNow(s *Service, id string) bool {
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	return s.relays.sending.Sending(id)
+	return s.relays.ExecutionView(context.Background(), id, false).Sending
 }
 
-// markSending has the first message of id's queue on its way; the caller holds the lock.
-func markSending(b *relayBook, id string) {
-	relay.Begin(&b.sending, id, append(slices.Clone(queueIn(b.st.Queue, id)), relayMsg{}), 0)
-}
-
-// relayFacts is what the relay remembers of its tries; the caller holds the lock.
-func relayFacts(s *Service) db.DeliveryTries {
-	return s.relays.tries.Snapshot(time.Time{}, math.MaxInt, math.MaxInt)
+// relayFacts is what the relay remembers of its tries, as the next hub is given it.
+func relayFacts(s *Service) (tries db.DeliveryTries) {
+	_, raw, err := s.relays.ExportMemory()
+	if err == nil {
+		err = json.Unmarshal(raw, &tries)
+	}
+	if err != nil {
+		panic(err)
+	}
+	return tries
 }
 
 func drainFinished(s *Service, id string) bool {
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	return !s.relays.sending.Sending(id) && s.relays.inflightCount.Load() == 0
+	return !drainingNow(s, id) && s.relays.InflightCount() == 0
 }
 
 func drainRelayTest(t *testing.T, s *Service, c proto.Session) {
@@ -924,33 +914,27 @@ func drainRelayTest(t *testing.T, s *Service, c proto.Session) {
 	waitFor(t, "the relay drain", func() bool { return drainFinished(s, c.SessionID) })
 }
 
-func stopRelayTimer(s *Service, to string) {
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	if timer := s.relays.holds[to]; timer != nil {
-		timer.Stop()
-		delete(s.relays.holds, to)
-	}
-}
+// stopRelayTimer stops the timers of s: a drain that conversation to waits for comes only by the test itself.
+func stopRelayTimer(s *Service, _ string) { s.relays.StopHolds() }
 
 func advanceRelayLook(t *testing.T, s *Service, to string, looks int) {
 	t.Helper()
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	q := queueIn(s.relays.st.Queue, to)
-	if len(q) == 0 || q[0].Looks != looks || q[0].TriedAt.IsZero() || q[0].LookAfter.IsZero() {
-		t.Fatalf("want a queued relay waiting after %d checks, got %+v", looks, q)
-	}
-	q[0].LookAfter = time.Now().Add(-time.Second)
+	editRelay(t, s, func(st *savedRelay) {
+		q := st.Queue[to]
+		if len(q) == 0 || q[0].Looks != looks || q[0].TriedAt.IsZero() || q[0].LookAfter.IsZero() {
+			t.Fatalf("want a queued relay waiting after %d checks, got %+v", looks, q)
+		}
+		q[0].LookAfter = time.Now().Add(-time.Second)
+	})
 }
 
-func savedRelay(t *testing.T, store *memStore, to string) relayMsg {
+func storedMessage(t *testing.T, store *memStore, to string) relay.Message {
 	t.Helper()
-	var state relayState
-	if ok, err := store.Setting(t.Context(), relayKey, &state); !ok || err != nil || len(queueIn(state.Queue, to)) != 1 {
+	var state savedRelay
+	if ok, err := store.Setting(t.Context(), relayStateKey, &state); !ok || err != nil || len(state.Queue[to]) != 1 {
 		t.Fatalf("read saved relay to %s: found %v, err %v, state %+v", to, ok, err, state)
 	}
-	return queueIn(state.Queue, to)[0]
+	return state.Queue[to][0]
 }
 
 // Timings can be set before constructing a service (including restarts),
@@ -958,48 +942,48 @@ func savedRelay(t *testing.T, store *memStore, to string) relayMsg {
 // Callbacks never consult testing.TB or the registry.
 type testRelayFixtures struct {
 	mu     sync.Mutex
-	limits relayTimings
-	books  []*relayBook
+	limits relay.Timing
+	books  []*atomic.Pointer[relay.Timing]
 }
 
 var relayFixtures sync.Map // testing.TB -> *testRelayFixtures
 
 func relayFixturesFor(t testing.TB) *testRelayFixtures {
-	v, loaded := relayFixtures.LoadOrStore(t, &testRelayFixtures{limits: defaultRelayTimings()})
+	v, loaded := relayFixtures.LoadOrStore(t, &testRelayFixtures{limits: relay.New(relay.Hosts{}, nil, nil, nil).Timings()})
 	if !loaded {
 		t.Cleanup(func() { relayFixtures.Delete(t) })
 	}
 	return v.(*testRelayFixtures)
 }
 
-func bindRelayTimings(t testing.TB, b *relayBook) {
+func bindRelayTimings(t testing.TB, b *atomic.Pointer[relay.Timing]) {
 	f := relayFixturesFor(t)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	limits := f.limits
-	b.timingOverride.Store(&limits)
+	b.Store(&limits)
 	f.books = append(f.books, b)
 }
 
-func updateRelayTimings(t testing.TB, change func(*relayTimings)) {
+func updateRelayTimings(t testing.TB, change func(*relay.Timing)) {
 	f := relayFixturesFor(t)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	change(&f.limits)
 	limits := f.limits
 	for _, b := range f.books {
-		b.timingOverride.Store(&limits)
+		b.Store(&limits)
 	}
 }
 
 func presenceTimes(t testing.TB, present, decision time.Duration) {
 	t.Helper()
-	updateRelayTimings(t, func(l *relayTimings) { l.present, l.decision = present, decision })
+	updateRelayTimings(t, func(l *relay.Timing) { l.Present, l.Decision = present, decision })
 }
 
 func ownerTurnTimes(t *testing.T, startWait, max time.Duration) {
 	t.Helper()
-	updateRelayTimings(t, func(l *relayTimings) { l.start, l.maxTurn = startWait, max })
+	updateRelayTimings(t, func(l *relay.Timing) { l.Start, l.MaxTurn = startWait, max })
 }
 
 func stopHolds(t *testing.T, s *Service) {
@@ -1007,24 +991,23 @@ func stopHolds(t *testing.T, s *Service) {
 	quiesceRelaysBeforeRestore(t, s)
 }
 
-func stopRelayCallbacks(b *relayBook) {
-	b.holdCallbacks.Close(&b.mu, &b.holds)
+func stopRelayCallbacks(s *Service) {
+	s.stopping.Store(true)
+	s.relays.StopHolds()
 }
 
 func quiesceRelaysBeforeRestore(t testing.TB, s *Service) {
 	t.Helper()
 	t.Cleanup(func() {
-		stopRelayCallbacks(&s.relays)
-		waitFor(t, "relay drains to finish", func() bool { return s.relays.inflightCount.Load() == 0 })
+		stopRelayCallbacks(s)
+		waitFor(t, "relay drains to finish", func() bool { return s.relays.InflightCount() == 0 })
 	})
 }
 
 // queuedRelays is a copy of conversation id's queue.
-func queuedRelays(s *Service, id string) []relayMsg {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return append([]relayMsg(nil), queueIn(b.st.Queue, id)...)
+func queuedRelays(s *Service, id string) []relay.Message {
+	v, _ := s.relays.ReadSignals(context.Background())
+	return v.Queues[id]
 }
 
 const quotedWords = "please ship the export fix before Friday, and keep the old format working"
@@ -1144,16 +1127,15 @@ func (d *dispatchPolicyHarness) planIn(t *testing.T, id string, over map[string]
 // markHandedOver puts the hand-over mark of #11699 on conversation id directly, as a hand-over sent into it would.
 func (d *dispatchPolicyHarness) markHandedOver(t *testing.T, id string) {
 	t.Helper()
-	b := &d.s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !d.s.relayLocked(context.Background()) {
-		t.Fatal("the relay state did not load")
-	}
-	if b.st.Handed == nil {
-		b.st.Handed = map[string]time.Time{}
-	}
-	b.st.Handed[id] = time.Now().UTC()
+	editRelay(t, d.s, func(rs *savedRelay) {
+		if !d.s.relays.EnsureLoaded(context.Background()) {
+			t.Fatal("the relay state did not load")
+		}
+		if rs.Handed == nil {
+			rs.Handed = map[string]time.Time{}
+		}
+		rs.Handed[id] = time.Now().UTC()
+	})
 }
 
 // stubCandidateSource is a fixed candidate source for the seam test; err makes it unreadable.
@@ -1307,10 +1289,10 @@ func shortenStartAdoptForTest(t *testing.T) {
 	})
 }
 
-func planDedicatedWorkspaceTask(t *testing.T, s *Service, over map[string]any) Todo {
+func planDedicatedWorkspaceTask(t *testing.T, s *Service, over map[string]any) todobook.Todo {
 	t.Helper()
 	known := map[string]bool{}
-	for _, todo := range s.todosOf(context.Background(), "conv1") {
+	for _, todo := range s.book().ConversationHistory(context.Background(), "conv1") {
 		known[todo.ID] = true
 	}
 	fields := map[string]any{
@@ -1338,9 +1320,9 @@ func planDedicatedWorkspaceTask(t *testing.T, s *Service, over map[string]any) T
 			}
 		}
 	}
-	var found Todo
+	var found todobook.Todo
 	waitFor(t, "the dedicated-workspace task start to settle", func() bool {
-		for _, todo := range s.todosOf(context.Background(), "conv1") {
+		for _, todo := range s.book().ConversationHistory(context.Background(), "conv1") {
 			if known[todo.ID] {
 				continue
 			}
@@ -1370,19 +1352,19 @@ func keptRefusal(code string) error {
 }
 
 // remedyingTask is a task of the main conversation conv1, supervised, on box, whose start failed with failure.
-func remedyingTask(t *testing.T, s *Service, f *fakeHub, failure error) (Todo, *TaskPlan) {
+func remedyingTask(t *testing.T, s *Service, f *fakeHub, failure error) (todobook.Todo, *TaskPlan) {
 	t.Helper()
 	return remedyingTaskAs(t, s, f, failure, "conv1", "plan_r")
 }
 
-func remedyingTaskAs(t *testing.T, s *Service, f *fakeHub, failure error, supervisor, planID string) (Todo, *TaskPlan) {
+func remedyingTaskAs(t *testing.T, s *Service, f *fakeHub, failure error, supervisor, planID string) (todobook.Todo, *TaskPlan) {
 	t.Helper()
 	return remedyingTaskFrom(t, s, f, failure, supervisor, supervisor, planID)
 }
 
 // remedyingTaskFrom starts a task from origin's plan under an explicitly assigned supervisor. Keeping those two facts
 // separate models a main-created task later put under a manual leader without rewriting its persisted plan (#5732).
-func remedyingTaskFrom(t *testing.T, s *Service, f *fakeHub, failure error, origin, supervisor, planID string) (Todo, *TaskPlan) {
+func remedyingTaskFrom(t *testing.T, s *Service, f *fakeHub, failure error, origin, supervisor, planID string) (todobook.Todo, *TaskPlan) {
 	t.Helper()
 	ctx := context.Background()
 	f.setFailStart(failure)
@@ -1454,7 +1436,7 @@ func launcherRetryHub(t *testing.T) (*Service, *fakeHub) {
 
 // failOnWork plans a read-only task on box with launcher work and a model of its own, which the terminal cannot run:
 // the task fails to start, and its plan keeps why. writable plans writable work the owner starts instead (#24899).
-func failOnWork(t *testing.T, s *Service, f *fakeHub, failure error, writable ...bool) (Todo, *TaskPlan) {
+func failOnWork(t *testing.T, s *Service, f *fakeHub, failure error, writable ...bool) (todobook.Todo, *TaskPlan) {
 	t.Helper()
 	f.setFailStart(failure)
 	task := map[string]any{"title": "Inspect", "prompt": "Inspect the logs", "machine": "box",

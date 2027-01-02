@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -34,7 +35,7 @@ func outcomeLeadInTurn(before ...proto.Item) []proto.Item {
 }
 
 // outcomeEnvCapturingLogs installs the recorder before the service starts its background work.
-func outcomeEnvCapturingLogs(t *testing.T, st Store) (*Service, *fakeHub, Todo, func() string) {
+func outcomeEnvCapturingLogs(t *testing.T, st Store) (*Service, *fakeHub, todobook.Todo, func() string) {
 	t.Helper()
 	var mu sync.Mutex
 	var lines []string
@@ -74,7 +75,7 @@ func TestTaskOutcomeIgnoresLeadInNarration(t *testing.T) {
 }
 
 // acceptReviewed supervises todo under conv1 and accepts it with note and its criteria's evidence (completeReviewChecks).
-func acceptReviewed(t *testing.T, s *Service, todo Todo, note string, criteria ...string) {
+func acceptReviewed(t *testing.T, s *Service, todo todobook.Todo, note string, criteria ...string) {
 	t.Helper()
 	ctx := context.Background()
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
@@ -149,7 +150,7 @@ func TestTaskOutcomeReportTextNotDetail(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 	s.superviseTodo(context.Background(), todo.ID, "conv1", []string{"PR 合并"}, 0)
 	// As report_to_supervisor keeps it: in memory (noteProgress).
-	if !s.noteProgress(context.Background(), todo.ID, TaskProgress{Kind: upReportDone, Text: text, Detail: detail, At: time.Now().UTC()}) {
+	if !s.noteProgress(context.Background(), todo.ID, todobook.TaskProgress{Kind: supervisequeue.UpReportDone, Text: text, Detail: detail, At: time.Now().UTC()}) {
 		t.Fatal("the done report was not kept")
 	}
 	acceptReviewed(t, s, todo, "看过了", "PR 合并")

@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -130,7 +131,7 @@ func TestCardLedgerReportGoesToTheMainConversationWithoutAPush(t *testing.T) {
 	if !kept[0].Internal {
 		t.Error("the card ledger report is not marked internal")
 	}
-	if shown, _ := s.queuedRelays(); len(shown["conv1"]) != 0 {
+	if shown, _ := s.relays.WaitingSenders(context.Background()); len(shown["conv1"]) != 0 {
 		t.Fatalf("the card ledger report is shown above the composer: %v", shown["conv1"])
 	}
 	if !strings.Contains(kept[0].Text, "Card ledger for "+yesterday.Format(time.DateOnly)) ||
@@ -146,12 +147,10 @@ func TestCardLedgerReportGoesToTheMainConversationWithoutAPush(t *testing.T) {
 }
 func seedDecisionForLedgerTest(s *Service, id, whyOwner string) {
 	now := time.Now().UTC()
-	s.todos.mu.Lock()
-	if s.todos.todos == nil {
-		s.todos.todos = map[string]*Todo{}
+	if todoRowsForTest(s) == nil {
+		replaceTodoRowsForTest(s, map[string]*todobook.Todo{})
 	}
-	s.todos.todos[id] = &Todo{ID: id, Title: "Decision " + id, Origin: "lead1", CreatedAt: now}
-	s.todos.mu.Unlock()
+	putTodo(s, todobook.Todo{ID: id, Title: "Decision " + id, Origin: "lead1", CreatedAt: now})
 	acceptancetest.Put(s.accept, id, acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "Choose the next step", Recommend: "Option A", WhyOwner: whyOwner, AskedAt: now})
 }
 

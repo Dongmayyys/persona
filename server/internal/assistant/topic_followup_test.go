@@ -22,13 +22,13 @@ import (
 )
 
 // Use existing entrypoints and raw wire maps so removing the implementation still compiles these regressions.
-func linkedFollowupTask(t *testing.T, database *db.DB, store Store) (*Service, *fakeHub, Todo, time.Time) {
+func linkedFollowupTask(t *testing.T, database *db.DB, store Store) (*Service, *fakeHub, todobook.Todo, time.Time) {
 	t.Helper()
 	s, f, task := newSupervisedServiceOn(t, store)
 	stopSupervisionTimers(s)
 	holdDigest(s)
 	now := time.Now().UTC().Truncate(time.Second)
-	th := TodoThread{Channel: "feishu", ChatID: "oc_example", ThreadID: "omt_example", Title: "Example questions"}
+	th := db.TodoThread{Channel: "feishu", ChatID: "oc_example", ThreadID: "omt_example", Title: "Example questions"}
 	requireSupervisionOK(t, database.SetTodoThread(context.Background(), task.ID, th, now.Add(-10*time.Minute)))
 	if _, err := s.bindThread(context.Background(), task.ID, th, nil); err != nil {
 		t.Fatal(err)
@@ -103,7 +103,7 @@ func TestLinkedTopicFollowupReachesAgentAndCurrentSupervisor(t *testing.T) {
 				f.setSessions("server",
 					proto.Session{SessionID: "conv1", Assistant: true, Status: proto.StatusIdle},
 					proto.Session{SessionID: "current", Assistant: true, Status: proto.StatusIdle})
-				if _, _, err := s.updateSupervision(context.Background(), task.ID, func(v *Supervision) bool {
+				if _, _, err := s.updateSupervision(context.Background(), task.ID, func(v *todobook.Supervision) bool {
 					v.Supervisor, v.SupervisorSource = "current", "explicit"
 					return true
 				}); err != nil {
@@ -369,7 +369,7 @@ func TestLinkedTopicFollowupQueuedCopyIsInvalidatedByRebinding(t *testing.T) {
 	requireSupervisionOK(t, err)
 	_, err = s.bindThread(context.Background(), task.ID, *task.Thread, nil)
 	requireSupervisionOK(t, err)
-	g.queuedCopy = true
+	g.QueuedCopy = true
 	_, ok = s.digestEntry(t.Context(), g, "")
 	flushLinkedFollowup(s)
 	failSupervisionIf(t, ok || len(f.notices()) != 0, "old binding's queued notification survived rebinding: %v %v", ok, f.notices())
@@ -519,7 +519,7 @@ func TestLinkedTopicFollowupBoundsReadsAndNotifiesUnsupervisedFallback(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
-		th := TodoThread{Channel: "feishu", ChatID: "oc_example", ThreadID: fmt.Sprintf("omt_example_%d", i)}
+		th := db.TodoThread{Channel: "feishu", ChatID: "oc_example", ThreadID: fmt.Sprintf("omt_example_%d", i)}
 		if err := database.SetTodoThread(context.Background(), task.ID, th, now.Add(-10*time.Minute)); err != nil {
 			t.Fatal(err)
 		}
@@ -705,7 +705,7 @@ func TestLinkedTopicFollowupProvisionalSentIsNotAnAck(t *testing.T) {
 	stopRelayTimer(s, "conv1")
 	unseen(false)
 	own, reopened, at := s.queuedDigestSignals("conv1")[0], todoNow(s, task.ID), now.Add(time.Minute)
-	own.queuedCopy, reopened.ReopenedAt = true, &at
+	own.QueuedCopy, reopened.ReopenedAt = true, &at
 	for _, record := range []string{"told", "ended"} { // the topic's next look ends the record of what is marked as told
 		current, _ := s.topicFollowupSignalHolds(t.Context(), todoNow(s, task.ID), own)
 		holds, err := s.topicFollowupSignalHolds(t.Context(), reopened, own)
@@ -729,7 +729,7 @@ func TestLinkedTopicFollowupBusySupervisorKeepsTypedWorkPending(t *testing.T) {
 	f.setSessions("server", proto.Session{SessionID: "conv1", Assistant: true, Status: proto.StatusWorking})
 	flushLinkedFollowup(s)
 	holdDigest(s)
-	if len(f.notices()) != 0 || s.queuedFor("conv1") != 0 ||
+	if len(f.notices()) != 0 || s.relays.QueueCount("conv1") != 0 ||
 		!slices.Contains(pendingKinds(s, task.ID), "topic_followup") ||
 		linkedFollowupStoredPending(t, database, task.ID)["supervisor_told"] == true {
 		t.Fatal("busy supervisor received an unchecked rendered relay or a false acknowledgment")

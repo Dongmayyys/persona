@@ -5,6 +5,10 @@ import (
 	"context"
 	"time"
 
+	"path"
+	"slices"
+	"strings"
+
 	"github.com/nwverse/persona/server/internal/assistant/healthtell"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -13,9 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/healthhost"
-	"path"
-	"slices"
-	"strings"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -57,7 +58,7 @@ func (s *Service) workouts() *workouts.Component {
 		HealthWorkoutReport:   s.healthTell().WorkoutReport,
 		HealthClaimed:         s.healthClaimed,
 		HealthWorkoutsBlocked: func(ctx context.Context) bool { return healthhost.WorkoutsBlocked(s.healthProjection(ctx, false)) },
-		HealthExtensions:      func() any { return healthhost.NewClaimedWorkouts(s.ext) },
+		HealthExtensions:      func() any { return healthhost.NewClaimedWorkouts(s.ext, s.workouts(), s.schedule()) },
 		LockedSchedule:        func(ctx context.Context) (*schedule.Schedule, error) { return s.schedule().LockedSchedule(ctx) },
 		SaveLocked:            func(sc *schedule.Schedule, tasks []schedule.Task) error { return s.schedule().SaveLocked(sc, tasks) },
 	})

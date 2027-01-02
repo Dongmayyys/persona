@@ -101,7 +101,7 @@ func (c *Component) LimitFallbackStillAllowed(ctx context.Context, current, targ
 	if profiles.PoolMode == "" {
 		return false, false
 	}
-	quota := c.host.LimitOfTurn(row).TurnErrorKind == proto.TurnErrorUsageLimit
+	quota := LimitOfTurn(row).TurnErrorKind == proto.TurnErrorUsageLimit
 	return slices.Contains(c.agyLimitFallbackOrder(ctx, current, profiles, configured, quota), target.Launcher), true
 }
 
@@ -197,7 +197,7 @@ func (c *Component) RankAgyAccounts(ctx context.Context, machine, model string, 
 		return nil
 	}
 	active := make(map[string]int)
-	sessions, _ := c.host.NodeSessionsWhere(machine, proto.ActiveAgySession)
+	sessions := c.nodeSessionsWhere(machine, proto.ActiveAgySession)
 	for _, session := range sessions {
 		active[session.Launcher]++
 	}

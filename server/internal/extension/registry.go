@@ -690,6 +690,7 @@ func (r *Registry) loadBuiltinRow(p *Extension, row Record) {
 // Keep the compiled program and its grants separate from the owner's choices.
 func (r *Registry) loadBuiltinSettings(p *Extension, row Record) {
 	p.Record.Enabled, p.Record.Config = row.Enabled, row.Config
+	p.Record.LegacyDataOwner = row.LegacyDataOwner
 	p.Record.PredatesOwnerProof = row.PredatesOwnerProof
 	if held := r.keptOff[row.ID]; held != nil {
 		held.row, p.Record.Enabled = row.Enabled, false
@@ -717,6 +718,12 @@ func (r *Registry) loadInstalledRow(ctx context.Context, row Record) *Extension 
 func (r *Registry) fromRow(row Record) *Extension {
 	row.clearBaseline()
 	row.NewInstallation = false
+	// memoryOnlyBuiltin is process-local state for a rowless compiled built-in. A
+	// persisted row (including the successor a handoff plan just committed) can never
+	// be the memory-only shell, so the flag must not leak from a yielded predecessor
+	// into an installed package; the next switch write would otherwise take the
+	// first-insert path against an existing row and fail the identity guard.
+	row.memoryOnlyBuiltin = false
 	row.Reconnect = nil
 	row.ExpectedRetention = time.Time{}
 	row.ExpectedConfig, row.DeleteSecrets = nil, nil
@@ -907,7 +914,7 @@ func (r *Registry) GrantedSettingStrings(scope, key string) []string {
 			granted = append(granted, held{p.Schema, slices.Clone(p.Record.Config)})
 		}
 	}
-	r.mu.Unlock()
+	r.mu.readUnlock()
 	var out []string
 	for _, g := range granted {
 		var settings map[string]json.RawMessage
@@ -927,7 +934,7 @@ func (r *Registry) GrantedSettingStrings(scope, key string) []string {
 // takes it out of the manifest nor stops a send that already happened from being recorded.
 func (r *Registry) SendsAsUser(id, contribution string) bool {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.mu.readUnlock()
 	p := r.extensions[id]
 	if p == nil || !p.Record.Enabled || p.Problem != "" || p.Full == nil {
 		return false
@@ -941,7 +948,7 @@ func (r *Registry) SendsAsUser(id, contribution string) bool {
 // extension manager's to add (extmgr/event_scope_grants.go).
 func (r *Registry) EventSubscribers(topic string, anyOf []string) []string {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.mu.readUnlock()
 	ids := []string{}
 	for id, p := range r.extensions {
 		if !p.Record.Enabled || p.Problem != "" || p.Manifest == nil {
@@ -968,7 +975,7 @@ type ErrorReportTaker struct {
 // switched on) take reports from source; source "" asks whether any takes some.
 func (r *Registry) ErrorReportTakers(source string) []ErrorReportTaker {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.mu.readUnlock()
 	var out []ErrorReportTaker
 	for id, p := range r.extensions {
 		if !p.Record.Enabled || p.Problem != "" || p.Manifest == nil || !p.Record.Granted.ErrorReports {
@@ -1062,12 +1069,17 @@ func (r *Registry) write(ctx context.Context, row Record) (time.Time, error) {
 	}
 	row = row.settingsRow()
 	prepareFirstInsert(&row)
+	firstInsert := row.InstalledAt.IsZero()
 	if row.InstalledAt.IsZero() {
-		row.InstalledAt = r.now()
+		row.InstalledAt = r.now().UTC().Truncate(time.Microsecond)
 	} else if row.freshBuiltinShell() {
 		row.NewInstallation, row.ExpectedID, row.ExpectedVersion = true, "", ""
 	}
-	row.UpdatedAt = r.revisionAfter(row.UpdatedAt)
+	revision := row.UpdatedAt
+	if firstInsert || row.freshBuiltinShell() {
+		revision = row.InstalledAt
+	}
+	row.UpdatedAt = r.revisionAfter(revision)
 	if row.Source == SourceInstalled {
 		row.ExpectedID, row.ExpectedVersion = row.ID, row.Version
 	}

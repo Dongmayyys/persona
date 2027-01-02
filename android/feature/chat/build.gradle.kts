@@ -1,4 +1,7 @@
 import com.android.build.gradle.tasks.factory.AndroidUnitTest
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.testing.Test
+import persona.buildlogic.registerDebugUnitTestShotsShards
 
 plugins {
     id("persona.android.library")
@@ -33,6 +36,9 @@ android {
 dependencies {
     implementation(project(":core:contracts"))
     implementation(project(":core:domain"))
+    // As in Inbox, only Debug needs the observer at runtime. Release inlines the false constant.
+    debugImplementation(project(":core:data"))
+    releaseCompileOnly(project(":core:data"))
     implementation(project(":core:designsystem"))
     implementation(project(":core:chatlist"))
     implementation(project(":core:navigation"))
@@ -66,61 +72,84 @@ dependencies {
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
 }
 
-// Complementary, build-cacheable debug unit-test shards for CI (#51464):
-//   - testDebugUnitTestShots: include("**/*Shots*.class") (~134 classes / ~805 tests)
-//   - testDebugUnitTestCore:  exclude("**/*Shots*.class") (~370 classes / ~2,419 tests)
-// Because both tasks use the exact same pattern as include vs exclude, every compiled test class belongs to
-// exactly one shard with zero omissions or overlap, while `:feature:chat:test` and `:feature:chat:testDebugUnitTest`
-// stay untouched for local whole-suite and `--tests` runs.
-val chatShotsTestPattern = "**/*Shots*.class"
+// Complementary, build-cacheable debug unit-test shards for CI (#51464, #52100, #53034, #53480):
+//   - testDebugUnitTestShotsA: include("**/[C..O]*Shots*.class") (~66 classes / ~422 tests, ~49.6%-51.2% CI time)
+//   - testDebugUnitTestShotsB: include("**/*Shots*.class") minus ShotsA (~68 classes / ~383 tests, ~48.8%-50.4% CI time)
+//   - testDebugUnitTestShots:  include("**/*Shots*.class") (~134 classes / ~805 tests; kept for ad-hoc local runs)
+//   - testDebugUnitTestCore:   exclude("**/*Shots*.class") (~377 classes / ~2,456 tests; kept for ad-hoc local runs)
+//   - testDebugUnitTestCoreA / testDebugUnitTestCoreB: strictly complementary split of Core by simple class-name
+//     prefix set P = ('C'..'L') (chosen from local + CI JUnit timings so CoreA ~50.5% / CoreB ~49.5%, 183 vs 194
+//     classes, separating heavy [C]/[D]/[F] tests from [A]/[B]/[M]/[P]/[S]/[T]). Registered here rather than in
+//     build-logic so the remote Android Gradle Build Cache stays valid.
+registerDebugUnitTestShotsShards(shotsShardAPrefixes = ('C'..'O').toList())
 
-fun registerChatDebugUnitTestShard(taskName: String, includeShots: Boolean) =
-    tasks.register<Test>(taskName) {
+val chatCoreShardAPrefixes = ('C'..'L').toList()
+
+fun registerChatCoreSubShards() {
+    val baseTaskName = "testDebugUnitTest"
+    val shotsPattern = "**/*Shots*.class"
+    val shardAPatterns = chatCoreShardAPrefixes.map { prefix -> "**/${prefix}*.class" }
+    val prefixLabel = chatCoreShardAPrefixes.joinToString("")
+
+    fun registerSubShard(
+        taskName: String,
+        descriptionText: String,
+        includes: List<String> = emptyList(),
+        excludes: List<String> = emptyList(),
+    ) = tasks.register(taskName, Test::class.java) {
         group = "verification"
-        description = if (includeShots) {
-            "Runs :feature:chat debug unit tests matching $chatShotsTestPattern."
-        } else {
-            "Runs :feature:chat debug unit tests excluding $chatShotsTestPattern."
-        }
+        description = descriptionText
         maxHeapSize = "1536m"
-        forkEvery = 40
+        forkEvery = 40L
         systemProperty("java.awt.headless", "true")
         jvmArgs(
             "--add-opens=java.base/java.io=ALL-UNNAMED",
             "--add-exports=java.base/jdk.internal.access=ALL-UNNAMED",
             "-XX:+ExitOnOutOfMemoryError",
         )
-        if (includeShots) {
-            include(chatShotsTestPattern)
-        } else {
-            exclude(chatShotsTestPattern)
+        if (includes.isNotEmpty()) {
+            include(includes)
+        }
+        if (excludes.isNotEmpty()) {
+            exclude(excludes)
         }
         reports.junitXml.outputLocation.set(layout.buildDirectory.dir("test-results/$taskName"))
         reports.html.outputLocation.set(layout.buildDirectory.dir("reports/tests/$taskName"))
     }
 
-val chatShotsShard = registerChatDebugUnitTestShard("testDebugUnitTestShots", includeShots = true)
-val chatCoreShard = registerChatDebugUnitTestShard("testDebugUnitTestCore", includeShots = false)
+    val coreA = registerSubShard(
+        taskName = "${baseTaskName}CoreA",
+        descriptionText = "Runs $path debug non-Shots unit tests whose class name starts with [$prefixLabel].",
+        includes = shardAPatterns,
+        excludes = listOf(shotsPattern),
+    )
+    val coreB = registerSubShard(
+        taskName = "${baseTaskName}CoreB",
+        descriptionText = "Runs $path debug non-Shots unit tests excluding class names starting with [$prefixLabel].",
+        excludes = listOf(shotsPattern) + shardAPatterns,
+    )
 
-// Wire upstream inputs directly from `testDebugUnitTest`'s FileCollections/Providers inside `afterEvaluate` rather than
-// `baseProvider.map { ... }`, because `TaskProvider.map` implicitly adds `dependsOn(testDebugUnitTest)` and would run
-// the entire unsharded suite before every shard.
-afterEvaluate {
-    val base = tasks.named("testDebugUnitTest", AndroidUnitTest::class.java).get()
-    for (shardProvider in listOf(chatShotsShard, chatCoreShard)) {
-        shardProvider.configure {
-            testClassesDirs = base.testClassesDirs
-            classpath = base.classpath
-            inputs.files(base.testConfigInputs.resourceApk)
-                .withPropertyName("androidResourceApk")
-                .withPathSensitivity(PathSensitivity.RELATIVE)
-            inputs.files(base.testConfigInputs.mergedAssets)
-                .withPropertyName("androidMergedAssets")
-                .withPathSensitivity(PathSensitivity.RELATIVE)
-            inputs.files(base.testConfigInputs.mergedManifest)
-                .withPropertyName("androidMergedManifest")
-                .withPathSensitivity(PathSensitivity.RELATIVE)
+    // Wire upstream inputs directly inside afterEvaluate rather than baseProvider.map { ... } so Gradle does not
+    // add an implicit dependsOn(base) that would run the entire unsharded suite before every shard.
+    afterEvaluate {
+        val base = tasks.named(baseTaskName, AndroidUnitTest::class.java).get()
+        for (shardProvider in listOf(coreA, coreB)) {
+            shardProvider.configure {
+                testClassesDirs = base.testClassesDirs
+                classpath = base.classpath
+                inputs.files(base.testConfigInputs.resourceApk)
+                    .withPropertyName("androidResourceApk")
+                    .withPathSensitivity(PathSensitivity.RELATIVE)
+                inputs.files(base.testConfigInputs.mergedAssets)
+                    .withPropertyName("androidMergedAssets")
+                    .withPathSensitivity(PathSensitivity.RELATIVE)
+                inputs.files(base.testConfigInputs.mergedManifest)
+                    .withPropertyName("androidMergedManifest")
+                    .withPathSensitivity(PathSensitivity.RELATIVE)
+            }
         }
     }
 }
+
+registerChatCoreSubShards()
 

@@ -73,6 +73,7 @@
 | [assistant-conversation-delete](#assistant-conversation-delete) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [extension-hosted-connectors](#extension-hosted-connectors) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [machine-op-guard-switch](#machine-op-guard-switch) | `P2` | `feature` | `shipped` | `gap` | `gap` | `gap` | `gap` |
+| [machine-model-run-slots](#machine-model-run-slots) | `P2` | `feature` | `shipped` | `gap` | `gap` | `gap` | `gap` |
 | [model-names-and-reply-model](#model-names-and-reply-model) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [model-inheritance-catalog](#model-inheritance-catalog) | `P2` | `api-migration` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [model-override-reset-restore](#model-override-reset-restore) | `P2` | `api-migration` | `shipped` | `gap` | `shipped` | `shipped` | `shipped` |
@@ -104,6 +105,7 @@
 | [assistant-computer-migration](#assistant-computer-migration) | `P1` | `feature` | `experiment` | `experiment` | `experiment` | `gap` | `gap` |
 | [passed-up-conversation-cards](#passed-up-conversation-cards) | `P1` | `sync-fix` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [machine-work-dir](#machine-work-dir) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
+| [hub-update-idle-after-backup](#hub-update-idle-after-backup) | `P2` | `sync-fix` | `shipped` | `shipped` | `n/a` | `n/a` | `n/a` |
 
 ## Item profiles
 
@@ -252,7 +254,7 @@
 5. **Exit bar**: Every client replays rewind_points.json.
 6. **Evidence**:
    - Issues: [#40310](https://github.com/nwverse/persona/issues/40310), [#41719](https://github.com/nwverse/persona/issues/41719)
-   - Paths: `server/internal/transcript/rewind_point.go`, `server/internal/node/assistant_rewind.go`, `apple/Shared/RewindPoints.swift`, `apple/Persona/Views/Rewind/RewindPointSheet.swift`, `web/src/lib/rewind-points.ts`, `web/src/pages/rewind/RewindPicker.tsx`, `spec/fixtures/rewind-edit/rewind_points.json`
+   - Paths: `server/internal/transcript/rewind_point.go`, `server/internal/node/assistant/rewind.go`, `apple/Shared/RewindPoints.swift`, `apple/Persona/Views/Rewind/RewindPointSheet.swift`, `web/src/lib/rewind-points.ts`, `web/src/pages/rewind/RewindPicker.tsx`, `spec/fixtures/rewind-edit/rewind_points.json`
 
 ### selective-background-unread
 
@@ -433,7 +435,7 @@
 5. **Exit bar**: Verify that each client retains queued evidence through a failed read and refuses a changed head.
 6. **Evidence**:
    - Issues: [#21867](https://github.com/nwverse/persona/issues/21867), [#40262](https://github.com/nwverse/persona/issues/40262)
-   - Paths: `server/internal/proto/codex.go`, `server/internal/node/codexqueue/renewal_test.go`, `web/src/views/chat/ChatView.queue-restore.test.tsx`, `web/src/views/chat/QueuePanel.send-now-background.test.tsx`
+   - Paths: `server/internal/proto/codex.go`, `server/internal/node/agentexec/codex/codexcache/renewal_test.go`, `web/src/views/chat/ChatView.queue-restore.test.tsx`, `web/src/views/chat/QueuePanel.send-now-background.test.tsx`
 
 ### quiet-relay-deliver-now
 
@@ -831,7 +833,7 @@
 2. **Impact**: Mobile users see a flat Inbox without folder organization or move controls, losing folder curation performed on Web.
 3. **Rollout**: Additive Inbox folder endpoints and folder fields on Inbox items; clients unaware of folders continue showing the flat feed without breaking triage.
 4. **Client status**:
-   - **Server** (`shipped`): `inbox_folders.go` implements folder definitions, item folder assignment, filtering, and manual-classification precedence.
+   - **Server** (`shipped`): `inbox/organize/folders.go` implements folder definitions, item folder assignment, filtering, and manual-classification precedence.
    - **Web** (`shipped`): `inbox-folders.ts` and `inbox-folder-filter.ts` provide folder browsing, filtering, move actions, and folder settings management.
    - **iOS** (`shipped`): `PersonaWire` (`InboxFolders.swift`, `InboxFoldersWire.swift`), `InboxModels.swift`, `InboxFoldersModel.swift`, `InboxFoldersViews.swift`, `InboxProjection.swift`, and `InboxView.swift` ship `/api/v1/inbox/folders` and `/api/v1/inbox/{id}/folder` APIs, folder breadcrumb/child/Unfiled browsing, row folder badges, Move-to-Folder picker (path, manual Unfiled, Let AI decide), Folder Settings, and 404/405 old-hub degradation.
    - **Android** (`gap`): `InboxEntries.kt` lacks Inbox folder browsing, filtering, and move-to-folder controls.
@@ -839,7 +841,7 @@
 5. **Exit bar**: iOS, Android, and Harmony support listing Inbox folders, filtering by folder, moving items between folders, and reflecting manual-classification precedence.
 6. **Evidence**:
    - Issues: [#18027](https://github.com/nwverse/persona/issues/18027), [#23577](https://github.com/nwverse/persona/issues/23577)
-   - Paths: `server/internal/assistant/inbox_folders.go`, `web/src/lib/inbox-folders.ts`, `web/src/lib/inbox-folder-filter.ts`, `apple/Packages/PersonaWire/Sources/PersonaWire/InboxFolders.swift`, `apple/Packages/PersonaWire/Sources/PersonaWire/InboxFoldersWire.swift`, `apple/Shared/InboxModels.swift`, `apple/Persona/Views/Inbox/InboxFoldersModel.swift`, `apple/Persona/Views/Inbox/InboxFoldersViews.swift`, `apple/Persona/Views/Inbox/InboxView.swift`, `apple/PersonaTests/InboxFoldersModelTests.swift`, `android/feature/inbox/src/main/kotlin/persona/feature/inbox/InboxEntries.kt`, `harmony/entry/src/main/ets/core/InboxFolders.ts`, `harmony/entry/src/main/ets/models/InboxWorkspace.ets`, `harmony/entry/src/main/ets/components/InboxWorkspacePage.ets`, `docs/assistant/inbox.md`
+   - Paths: `server/internal/assistant/inbox/organize/folders.go`, `web/src/lib/inbox-folders.ts`, `web/src/lib/inbox-folder-filter.ts`, `apple/Packages/PersonaWire/Sources/PersonaWire/InboxFolders.swift`, `apple/Packages/PersonaWire/Sources/PersonaWire/InboxFoldersWire.swift`, `apple/Shared/InboxModels.swift`, `apple/Persona/Views/Inbox/InboxFoldersModel.swift`, `apple/Persona/Views/Inbox/InboxFoldersViews.swift`, `apple/Persona/Views/Inbox/InboxView.swift`, `apple/PersonaTests/InboxFoldersModelTests.swift`, `android/feature/inbox/src/main/kotlin/persona/feature/inbox/InboxEntries.kt`, `harmony/entry/src/main/ets/core/InboxFolders.ts`, `harmony/entry/src/main/ets/models/InboxWorkspace.ets`, `harmony/entry/src/main/ets/components/InboxWorkspacePage.ets`, `docs/assistant/inbox.md`
 
 ### rust-core-continuity
 
@@ -854,12 +856,12 @@
    - **Server** (`n/a`): Server owns HTTP/WebSocket event streams and replay contracts; `native/app-core` is a shared client-side Rust core library for mobile platforms.
    - **Web** (`n/a`): Web runs TypeScript in the browser/Electron renderer and does not embed the native mobile `native/app-core` FFI library.
    - **iOS** (`gap`): `ProductionContinuityShadow.swift` links `PersonaCore` in `#if DEBUG && os(iOS)` shadow mode only; Release builds remain on Swift continuity code.
-   - **Android** (`gap`): `RustContinuityAdapter.kt` exists and runs in DEBUG/tests, but Release `ContinuityAdapters.kt` hardcodes `KotlinContinuityAdapter`.
-   - **Harmony** (`shipped`): `CoreContinuityDriver.ts`, `NativeCore.ets`, `PersonaCore.ts`, and `TranscriptModel.ets` drive production chat continuity, gap-fill recovery, `ListOp` item deltas, and snapshot continuity through `native/app-core` (`libpersona_core_ohos.so`), alongside `CoreProjections.ts` and `AgentListAdapter.ts`.
+   - **Android** (`gap`): `RustContinuityAdapter.kt` and the opt-in `ShadowSyncDriverAdapter.kt` compare with Kotlin in DEBUG/tests. Release keeps `KotlinContinuityAdapter` and `OkHttpHubConnection` authoritative.
+   - **Harmony** (`shipped`): `CoreContinuityDriver.ts` drives chat continuity and snapshot recovery. `CoreSyncDriver.ts` supplies event socket retry and cursor decisions through the same `libpersona_core_ohos.so` registry with a TypeScript fallback. `CoreProjections.ts` and `AgentListAdapter.ts` handle projections.
 5. **Exit bar**: iOS, Android, and Harmony Release builds drive production chat continuity and recovery through `native/app-core` with zero shadow parity regressions.
 6. **Evidence**:
-   - Issues: [#6793](https://github.com/nwverse/persona/issues/6793)
-   - Paths: `native/app-core/Cargo.toml`, `apple/Persona/App/ProductionContinuityShadow.swift`, `apple/Packages/PersonaCore/Sources/PersonaCore/CoreContinuityShadow.swift`, `android/core/data/src/release/kotlin/persona/core/data/ContinuityAdapters.kt`, `android/core/data/src/main/kotlin/persona/core/data/RustContinuityAdapter.kt`, `harmony/entry/src/main/ets/core/CoreContinuityDriver.ts`, `harmony/entry/src/main/ets/core/CoreProjections.ts`, `harmony/entry/src/main/ets/core/PersonaCore.ts`, `harmony/entry/src/main/ets/core/AgentListAdapter.ts`, `harmony/entry/src/main/ets/platform/NativeCore.ets`, `harmony/entry/src/main/ets/models/TranscriptModel.ets`, `docs/plans/plan-rust-core.md`
+   - Issues: [#6793](https://github.com/nwverse/persona/issues/6793), [#51872](https://github.com/nwverse/persona/issues/51872)
+   - Paths: `native/app-core/Cargo.toml`, `harmony/entry/src/main/ets/core/CoreSyncDriver.ts`, `harmony/entry/src/main/ets/models/ClientConnectionController.ets`, `android/core/data/src/debug/kotlin/persona/core/data/ShadowSyncDriverAdapter.kt`, `apple/Persona/App/ProductionContinuityShadow.swift`, `apple/Packages/PersonaCore/Sources/PersonaCore/CoreContinuityShadow.swift`, `android/core/data/src/release/kotlin/persona/core/data/ContinuityAdapters.kt`, `android/core/data/src/main/kotlin/persona/core/data/RustContinuityAdapter.kt`, `harmony/entry/src/main/ets/core/CoreContinuityDriver.ts`, `harmony/entry/src/main/ets/core/CoreProjections.ts`, `harmony/entry/src/main/ets/core/PersonaCore.ts`, `harmony/entry/src/main/ets/core/AgentListAdapter.ts`, `harmony/entry/src/main/ets/platform/NativeCore.ets`, `harmony/entry/src/main/ets/models/TranscriptModel.ets`, `docs/plans/plan-rust-core.md`
 
 ### extension-client-platforms
 
@@ -900,7 +902,7 @@
 5. **Exit bar**: Each client validates `persona://compose` action URLs and prefills the owning assistant's editable composer draft without sending.
 6. **Evidence**:
    - Issues: [#16714](https://github.com/nwverse/persona/issues/16714)
-   - Paths: `server/internal/extmgr/compose_link.go`, `web/src/lib/extension-ui-app-stream.ts`, `web/src/lib/extension-prompts.ts`, `apple/Packages/PersonaWire/Sources/PersonaWire/ExtensionComposeLink.swift`, `apple/Persona/App/ExtensionSystemPresentation.swift`, `apple/PersonaTests/ExtensionComposeHandoffTests.swift`, `android/app/src/main/java/persona/android/ui/ExtensionCompose.kt`, `harmony/entry/src/main/ets/core/ExtensionLinks.ts`, `harmony/entry/src/main/ets/models/ExtensionUI.ets`, `harmony/entry/src/main/ets/pages/Index.ets`, `docs/extensions/extensions.md`
+   - Paths: `server/internal/extension/compose_link.go`, `web/src/lib/extension-ui-app-stream.ts`, `web/src/lib/extension-prompts.ts`, `apple/Packages/PersonaWire/Sources/PersonaWire/ExtensionComposeLink.swift`, `apple/Persona/App/ExtensionSystemPresentation.swift`, `apple/PersonaTests/ExtensionComposeHandoffTests.swift`, `android/app/src/main/java/persona/android/ui/ExtensionCompose.kt`, `harmony/entry/src/main/ets/core/ExtensionLinks.ts`, `harmony/entry/src/main/ets/models/ExtensionUI.ets`, `harmony/entry/src/main/ets/pages/Index.ets`, `docs/extensions/extensions.md`
 
 ### new-agent-pin-default-model
 
@@ -933,7 +935,7 @@
 2. **Impact**: Without it, a client keeps a Translate button under replies already in the reader's language, which only answers "already in your language".
 3. **Rollout**: Additive optional item field; an older hub or a client that ignores it keeps today's button under every finished reply.
 4. **Client status**:
-   - **Server** (`shipped`): `server/internal/textlang` reads a reply's language off its words; the node sets `text_lang` on assistant text items on every path to the hub, which forwards it (`node/text_lang.go`).
+   - **Server** (`shipped`): `server/internal/textlang` reads a reply's language off its words; the node sets `text_lang` on assistant text items on every path to the hub, which forwards it (`node/transcriptindex/stream/language.go`).
    - **Web** (`shipped`): `offersTranslation` in `lib/reply-translation.ts`; Translate moves into the reply's ⋯ / context menu (`views/shell/chat/MessageActions.tsx`).
    - **iOS** (`shipped`): `ReplyLanguage.offersTranslation` and `ReplyTranslations.menuAction` in `Views/Chat/ReplyUsage.swift`; Translate in the long-press bar.
    - **Android** (`shipped`): `Item.textLang`, `ReplyLanguage.offersTranslation`, `HttpTranslationTransport` streaming `/api/v1/translate/message`, `ReplyTranslationManager`, and `MessageActionBar`/`MessageMenu` hide the inline Translate button when `text_lang` matches the interface language family, offer Translate in the reply menu instead, bring the button back while translating/showing, and replay the shared fixture (#21713).
@@ -941,7 +943,7 @@
 5. **Exit bar**: Android and Harmony hide the button for a reply in the interface language, keep Translate in the reply's menu, and pass the shared fixture.
 6. **Evidence**:
    - Issues: [#21695](https://github.com/nwverse/persona/issues/21695), [#21713](https://github.com/nwverse/persona/issues/21713)
-   - Paths: `server/internal/textlang/textlang.go`, `server/internal/node/text_lang.go`, `web/src/lib/reply-translation.ts`, `apple/Persona/Views/Chat/ReplyUsage.swift`, `android/core/domain/src/main/kotlin/persona/core/domain/translate/ReplyLanguage.kt`, `android/core/domain/src/test/kotlin/persona/core/domain/translate/ReplyLanguageFixtureTest.kt`, `android/feature/chat/src/main/kotlin/persona/feature/chat/ReplyTranslationManager.kt`, `harmony/entry/src/main/ets/core/ReplyTranslation.ts`, `harmony/entry/src/main/ets/components/Conversation.ets`, `harmony/tests/reply-translation-protocol.test.mjs`, `spec/fixtures/reply-language/cases.json`
+   - Paths: `server/internal/textlang/textlang.go`, `server/internal/node/transcriptindex/stream/language.go`, `web/src/lib/reply-translation.ts`, `apple/Persona/Views/Chat/ReplyUsage.swift`, `android/core/domain/src/main/kotlin/persona/core/domain/translate/ReplyLanguage.kt`, `android/core/domain/src/test/kotlin/persona/core/domain/translate/ReplyLanguageFixtureTest.kt`, `android/feature/chat/src/main/kotlin/persona/feature/chat/ReplyTranslationManager.kt`, `harmony/entry/src/main/ets/core/ReplyTranslation.ts`, `harmony/entry/src/main/ets/components/Conversation.ets`, `harmony/tests/reply-translation-protocol.test.mjs`, `spec/fixtures/reply-language/cases.json`
 
 ### translation-switched-off
 
@@ -1210,6 +1212,26 @@
 6. **Evidence**:
    - Issues: [#25340](https://github.com/nwverse/persona/issues/25340)
    - Paths: `server/internal/devices/op_guard.go`, `server/internal/node/secgate/op_guard.go`, `server/internal/hub/httpauth/self_settings_opguard.go`, `docs/extensions/secret-providers.md`
+
+### machine-model-run-slots
+
+**Title:** Per-machine number of background model requests at once · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Show the number per computer under its advanced settings from `GET /api/v1/machines/{mid}/model-run-slots` and change it with `PUT {"slots"}`, 1 to 16 and 2 by default.
+   - Hide it when the hub answers 404 (a hub older than the route).
+2. **Impact**: An owner of a large workstation can let more background model requests run there at once, so bursts stop timing out while they wait.
+3. **Rollout**: Additive route and node.configure field; a hub or node that never says keeps two at once, and the assistant can already change it through `persona_settings` with a phone card.
+4. **Client status**:
+   - **Server** (`shipped`): `devices/model_run_slots.go` keeps the number and sends `node.configure model_run_slots`; `node/modelrun.go` admits waiting and later calls by it; `hub/httpauth/self_settings_modelrun.go` adds `agents.model_run_slots`.
+   - **Web** (`gap`): No settings row yet; the number is reachable through the API and the assistant's `persona_settings`.
+   - **iOS** (`gap`): No settings row yet; the number is reachable through the API and the assistant's `persona_settings`.
+   - **Android** (`gap`): No settings row yet; the number is reachable through the API and the assistant's `persona_settings`.
+   - **Harmony** (`gap`): No settings row yet; the number is reachable through the API and the assistant's `persona_settings`.
+5. **Exit bar**: Every client with machine settings shows the number for each computer, reads and writes the route, and hides it on a hub without the route.
+6. **Evidence**:
+   - Issues: [#52264](https://github.com/nwverse/persona/issues/52264)
+   - Paths: `server/internal/devices/model_run_slots.go`, `server/internal/node/modelrun.go`, `server/internal/hub/httpauth/self_settings_modelrun.go`, `docs/assistant/model-config.md`
 
 ### model-names-and-reply-model
 
@@ -1860,3 +1882,22 @@
 6. **Evidence**:
    - Issues: [#51147](https://github.com/nwverse/persona/issues/51147), [#51165](https://github.com/nwverse/persona/issues/51165), [#51272](https://github.com/nwverse/persona/issues/51272)
    - Paths: `server/internal/proto/machine_work_dir.go`, `server/internal/devices/work_dir.go`, `server/internal/node/machineops/work_dir_setting.go`, `web/src/views/machines/WorkDirSetting.tsx`, `web/src/views/machines/useWorkDir.ts`, `web/src/views/machines/MachineDetail.tsx`
+
+### hub-update-idle-after-backup
+
+**Title:** Keep the completed backup visible when a hub update waits again · **Priority:** `P2` · **Kind:** `sync-fix`
+
+1. **Client changes** (`sync-fix`):
+   - Keep Waiting for idle active and Backup complete on a live update or a fresh read when the hub reports `waiting_after_backup`.
+2. **Impact**: People following an update can tell whether the current update has already saved its snapshot.
+3. **Rollout**: The optional flag is absent on older hubs. The last saved receipt can belong to an earlier update.
+4. **Client status**:
+   - **Server** (`shipped`): Checks computers before taking a snapshot and reports a later wait in both HTTP and push status.
+   - **Web** (`shipped`): The existing update strip shows completed work independently of the active wait.
+   - **iOS** (`n/a`): Apple shows the current phase and its details without a strip of completed stages.
+   - **Android** (`n/a`): The update screen shows the current state and busy list without a strip of completed stages.
+   - **Harmony** (`n/a`): Settings shows a state label without a strip of completed stages.
+5. **Exit bar**: Every client with the stage strip preserves the completed backup through a second wait and reload.
+6. **Evidence**:
+   - Issues: [#52440](https://github.com/nwverse/persona/issues/52440)
+   - Paths: `server/internal/hub/updateprogram/pipeline.go`, `web/src/views/settings/HubUpdatePipeline.tsx`, `apple/Persona/Views/Settings/HubUpdateViews.swift`, `android/feature/settings/src/main/kotlin/persona/feature/settings/HubUpdateScreen.kt`, `harmony/entry/src/main/ets/core/PhoneSettingsNavigation.ts`

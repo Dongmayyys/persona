@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 )
@@ -65,10 +66,10 @@ func TestDraftPROwnershipReadsAuthenticatedAuthor(t *testing.T) {
 	}
 }
 
-func pendingDraftPR(s *Service, id, url string) (superviseSignal, bool) {
+func pendingDraftPR(s *Service, id, url string) (supervisequeue.Signal, bool) {
 	s.supervise.mu.Lock()
 	defer s.supervise.mu.Unlock()
-	g, ok := s.supervise.pending[(superviseSignal{Todo: id, Kind: sigDraftPR, PRURL: url}).id()]
+	g, ok := s.supervise.pending[(supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigDraftPR, PRURL: url}).ID()]
 	return g, ok
 }
 
@@ -152,9 +153,9 @@ func TestDraftPRLegacyQueuedSignalIsRetired(t *testing.T) {
 			if err := s.applyPRStatus(t.Context(), task, status); err != nil {
 				t.Fatal(err)
 			}
-			g := superviseSignal{Todo: task.ID, Kind: sigDraftPR, PRURL: task.PRURL, Key: task.PRURL + "@head-a", At: time.Now().Add(-time.Hour)}
+			g := supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigDraftPR, PRURL: task.PRURL, Key: task.PRURL + "@head-a", At: time.Now().Add(-time.Hour)}
 			s.supervise.mu.Lock()
-			s.supervise.pending[g.id()] = g
+			s.supervise.pending[g.ID()] = g
 			s.supervise.mu.Unlock()
 
 			switch changed {
@@ -166,28 +167,20 @@ func TestDraftPRLegacyQueuedSignalIsRetired(t *testing.T) {
 			case "ready":
 				row := todoNow(s, task.ID)
 				row.PRStatus.Draft = false
-				s.todos.mu.Lock()
-				s.todos.todos[task.ID].PRStatus = row.PRStatus
-				s.todos.mu.Unlock()
+				bookEditFull(s, task.ID, func(t *todobook.Todo) { t.PRStatus = row.PRStatus })
 			case "closed":
 				row := todoNow(s, task.ID)
 				row.PRStatus.State = "closed"
-				s.todos.mu.Lock()
-				s.todos.todos[task.ID].PRStatus = row.PRStatus
-				s.todos.mu.Unlock()
+				bookEditFull(s, task.ID, func(t *todobook.Todo) { t.PRStatus = row.PRStatus })
 			case "unlinked":
 				s.setTaskStage(t.Context(), task.ID, "review", "https://github.com/example/app/pull/13")
 			case "completed":
 				now := time.Now()
-				s.todos.mu.Lock()
-				s.todos.todos[task.ID].DoneAt = &now
-				s.todos.mu.Unlock()
+				bookEditFull(s, task.ID, func(t *todobook.Todo) { t.DoneAt = &now })
 			case "stale":
 				row := todoNow(s, task.ID)
 				row.PRStatus.CheckedAt = time.Now().Add(-triagePRStatusFreshFor - time.Second)
-				s.todos.mu.Lock()
-				s.todos.todos[task.ID].PRStatus = row.PRStatus
-				s.todos.mu.Unlock()
+				bookEditFull(s, task.ID, func(t *todobook.Todo) { t.PRStatus = row.PRStatus })
 			}
 
 			if e, ok := s.digestEntry(t.Context(), g, ""); ok {

@@ -79,14 +79,14 @@ func TestAChatThatIsNobodysNoLonger(t *testing.T) {
 			node.OnRequest = func(context.Context, string, json.RawMessage) (any, error) { return map[string]any{"ok": true}, nil }
 			wg.Go(func() { _ = node.Serve(ctx, nodeEnd) })
 			wg.Go(func() {
-				_ = orcahost.NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, bridgeEnd, local, t.Logf).Run(ctx, "test", "inst", 50*time.Millisecond, 50*time.Millisecond, 50*time.Millisecond)
+				_ = orcahost.NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, bridgeEnd, local.deps(), t.Logf).Run(ctx, "test", "inst", 50*time.Millisecond, 50*time.Millisecond, 50*time.Millisecond)
 			})
 			t.Cleanup(func() { cancel(); _ = bridgeEnd.Close(); _ = nodeEnd.Close(); wg.Wait() })
 			raw, _ := json.Marshal(proto.SessionsBotsRequest{Sessions: []wireids.SessionID{chat}})
 			says := func(want string) {
 				t.Helper()
 				waitUntil(t, "the computer to say "+want, func() bool {
-					answer, _, _ := orca.AboutChats(ctx, proto.MethodSessionsBots, raw, func() string { return path }, nil, func(string) string { return "" }, noRule{})
+					answer, _, _ := orca.AboutChats(ctx, proto.MethodSessionsBots, raw, orca.NewChats(func() string { return path }, func() proto.CodexConfig { return proto.CodexConfig{} }, nil), nil, func(string) string { return "" }, noRule{})
 					got := answer.(proto.SessionsBots)
 					bots := []proto.BotID{}
 					for _, c := range got.Chats {

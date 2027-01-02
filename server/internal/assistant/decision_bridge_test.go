@@ -17,6 +17,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/decisionbridge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -44,13 +45,13 @@ func writeTokenFile(t *testing.T, content string, mode os.FileMode) string {
 // origin checks unchanged.
 func TestTodosConfigDefaultOffPreservesReusableTodoRefusals(t *testing.T) {
 	e := newThreadEnv(t, nil)
-	putTodo(e.s, Todo{
+	putTodo(e.s, todobook.Todo{
 		ID:     "todo_busy",
 		Title:  "Busy Todo",
 		Origin: "m1",
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "agent01"}},
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "agent01", LinkedAt: time.Now()}},
 	})
-	putTodo(e.s, Todo{
+	putTodo(e.s, todobook.Todo{
 		ID:     "todo_other_conv",
 		Title:  "Other Conv Todo",
 		Origin: "conv_other",
@@ -70,15 +71,15 @@ func TestTodosConfigDefaultOffPreservesReusableTodoRefusals(t *testing.T) {
 // conversations) while keeping the serialized Todo JSON 100% compatible with existing iOS clients.
 func TestTodosConfigMultiAgentReuseAndSoftBindingIOSCompatible(t *testing.T) {
 	now := time.Now().UTC().Add(-time.Minute)
-	seedTodo := Todo{
+	seedTodo := todobook.Todo{
 		ID:        "todo_shared",
 		Title:     "Shared Goal",
 		Notes:     "initial notes",
 		Origin:    "other_conv",
 		CreatedAt: now,
 		UpdatedAt: now,
-		Spaces:    []TodoSpace{},
-		Agents:    []TodoAgent{{MachineID: "box", SessionID: "agent_existing", LinkedAt: now, Title: "Worker 1", Source: "manual"}},
+		Spaces:    []todobook.TodoSpace{},
+		Agents:    []todobook.TodoAgent{{MachineID: "box", SessionID: "agent_existing", LinkedAt: now, Title: "Worker 1", Source: "manual"}},
 	}
 
 	// Capture baseline GET /api/v1/todos JSON keys with all todos switches off (default).
@@ -98,8 +99,8 @@ func TestTodosConfigMultiAgentReuseAndSoftBindingIOSCompatible(t *testing.T) {
 
 	e := newThreadEnv(t, nil)
 	e.f.hello.Todos = &assistantwire.TodosConfig{
-		SoftBinding:          boolPtr(true),
-		AllowMultiAgentReuse: boolPtr(true),
+		SoftBinding:          proto.BoolTrue,
+		AllowMultiAgentReuse: proto.BoolTrue,
 	}
 	putTodo(e.s, seedTodo)
 
@@ -148,7 +149,7 @@ func TestTodosConfigMultiAgentReuseAndSoftBindingIOSCompatible(t *testing.T) {
 			t.Fatalf("missing required iOS Todo JSON key %q", req)
 		}
 	}
-	var decoded Todo
+	var decoded todobook.Todo
 	if err := json.Unmarshal(payload.Todos[0], &decoded); err != nil {
 		t.Fatalf("unmarshal Todo: %v", err)
 	}
@@ -164,7 +165,7 @@ func TestTodosConfigMultiAgentReuseAndSoftBindingIOSCompatible(t *testing.T) {
 func TestSoftBindingProtectsFreeExternalSessions(t *testing.T) {
 	t.Run("soft_binding on protects free orca and lead sessions", func(t *testing.T) {
 		e := newTodoEnv(t, nil)
-		e.f.hello.Todos = &assistantwire.TodosConfig{SoftBinding: boolPtr(true)}
+		e.f.hello.Todos = &assistantwire.TodosConfig{SoftBinding: proto.BoolTrue}
 		td := e.create("Project Work")
 		e.f.setSessions("macbook")
 		e.must("PUT", "/api/v1/todos/"+td.ID+"/spaces/macbook/repo", "")
@@ -255,7 +256,7 @@ func TestSoftBindingLeadMarkerUsesWordBoundaries(t *testing.T) {
 
 func TestSoftBindingExplicitSpaceLinkAttachesFreeSessions(t *testing.T) {
 	e := newTodoEnv(t, nil)
-	e.f.hello.Todos = &assistantwire.TodosConfig{SoftBinding: boolPtr(true)}
+	e.f.hello.Todos = &assistantwire.TodosConfig{SoftBinding: proto.BoolTrue}
 	td := e.create("Explicit Workspace")
 	sessions := []proto.Session{
 		{SessionID: "s_orca", Title: "Free Orca", SpaceName: "repo", Host: host.Orca, Status: proto.StatusWorking},
@@ -449,9 +450,9 @@ func (h *bridgeRecorder) requests() []capturedBridgeReq {
 func installTestBridge(s *Service, rt http.RoundTripper) {
 	s.dbridge = decisionbridge.New(
 		s.todosConfig,
-		s.todos.activeTodoForSession,
+		s.book().ActiveTodoForSession,
 		func(id string) string {
-			if todo, ok := s.todoNow(id); ok {
+			if todo, ok := s.book().Now(id); ok {
 				return todo.Title
 			}
 			return ""
@@ -463,12 +464,12 @@ func installTestBridge(s *Service, rt http.RoundTripper) {
 
 func bridgeConfig(endpoint string, tokenFile string, timeoutMS int, approvals, decisions *bool) *assistantwire.TodosConfig {
 	return &assistantwire.TodosConfig{DecisionBridge: &assistantwire.DecisionBridgeConfig{
-		Enabled:           boolPtr(true),
+		Enabled:           proto.BoolTrue,
 		Endpoint:          endpoint,
 		TokenFile:         tokenFile,
 		TimeoutMS:         timeoutMS,
-		SyncApprovals:     approvals,
-		SyncTodoDecisions: decisions,
+		SyncApprovals:     assistantwire.LabChoiceOf(approvals),
+		SyncTodoDecisions: assistantwire.LabChoiceOf(decisions),
 	}}
 }
 
@@ -490,7 +491,7 @@ func TestDecisionBridgeInsertedDecisions(t *testing.T) {
 			st := newMemDecisionStore(db.TodoRow{ID: "td_direct", Title: "Direct decisions", CreatedAt: now, UpdatedAt: now})
 			e := newTodoEnv(t, st)
 			e.f.hello.Todos = bridgeConfig("https://bridge.test/api", writeTokenFile(t, "fixture-bridge-auth", 0o600), 2000, nil, tc.syncDecisions)
-			e.f.hello.Todos.DecisionBridge.Enabled = tc.enabled
+			e.f.hello.Todos.DecisionBridge.Enabled = assistantwire.LabChoiceOf(tc.enabled)
 			installTestBridge(e.s, rt)
 			wantRows := map[string]db.TodoDecisionRow{}
 

@@ -7,7 +7,10 @@ import (
 	"strings"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
@@ -24,7 +27,7 @@ import (
 func (h externalDispatch) Active(ctx context.Context, prior externalDelivery) bool {
 	s := h.Service
 	if prior.Target.Kind == w.ExternalTargetTodo {
-		t, ok := s.todoNow(string(prior.Target.ID))
+		t, ok := s.book().Now(string(prior.Target.ID))
 		return source.ExternalTodoActive(prior, t, ok)
 	}
 	d, ok := s.externalDirection(ctx, prior.Target)
@@ -108,9 +111,9 @@ func (h externalDispatch) SendOwner(ctx context.Context, work w.ExternalInboxWor
 	}
 	// The existing durable relay can append to a live supervisor or queue
 	// the update for it. It does not start a task in another direction.
-	if _, err := s.queueRelayDurable(dest.Session, relayMsg{
+	if _, err := s.queueRelayDurable(dest.Session, relay.Message{
 		From: string(dest.Target.ID), FromTitle: i18n.T(s.lang(ctx), "assistant-conversations.inbox_notice_source"),
-		Tool: noticeTool, Text: text,
+		Tool: relay.NoticeTool, Text: text,
 		At: work.ReceivedAt, OnceID: "external-inbox-" + work.Key,
 	}); err != nil {
 		// The queue write may have committed before its answer was lost.
@@ -125,7 +128,7 @@ func (h externalDispatch) SendOwner(ctx context.Context, work w.ExternalInboxWor
 
 func (s *Service) resolveExternalRecipient(ctx context.Context, ref w.ExternalRef, dest *externalDelivery, route w.ExternalDeliveryRoute) {
 	if dest.Target.Kind == w.ExternalTargetTodo {
-		t, ok := s.todoNow(string(dest.Target.ID))
+		t, ok := s.book().Now(string(dest.Target.ID))
 		if source.ExternalDirectAgentAllowed(ref, route, t, ok) {
 			if r := s.resolveLatestBoundAgent(ctx, t, taskapp.LiveExternalAgent); r.found {
 				dest.Method, dest.Machine, dest.Session = "session", r.session.MachineID, r.session.SessionID
@@ -140,13 +143,13 @@ func (s *Service) resolveExternalSupervisor(ctx context.Context, dest *externalD
 	dest.Method, dest.Machine, dest.Session = "feed", "", ""
 	here := s.settings(ctx)
 	var (
-		t              Todo
+		t              todobook.Todo
 		todoFound      bool
 		todoDirection  string
 		supervisorLive bool
 	)
 	if dest.Target.Kind == w.ExternalTargetTodo {
-		t, todoFound = s.todoNow(string(dest.Target.ID))
+		t, todoFound = s.book().Now(string(dest.Target.ID))
 		if todoFound && source.ExternalTodoOpen(t) {
 			if t.Supervision != nil && t.Supervision.Supervisor != "" {
 				id := t.Supervision.Supervisor
@@ -188,11 +191,11 @@ func (s *Service) resolveExternalSupervisor(ctx context.Context, dest *externalD
 
 func (s *Service) recordExternalDelivery(ctx context.Context, work w.ExternalInboxWork, dest externalDelivery, owner, uncertain bool) error {
 	id := string(dest.Target.ID)
-	var t Todo
+	var t todobook.Todo
 	main := ""
 	leaderRef := false
 	if dest.Target.Kind == w.ExternalTargetTodo {
-		t, _ = s.todoNow(id)
+		t, _ = s.book().Now(id)
 		leaderRef = t.Origin != "" && s.isLeaderRef(t.Origin)
 		if t.Origin == "" || leaderRef {
 			main = s.settings(ctx).Main
@@ -230,7 +233,7 @@ func (s *Service) makeExternalTodo(ctx context.Context, work w.ExternalInboxWork
 			}
 		}
 	}
-	if _, exists := s.todoNow(id); exists {
+	if _, exists := s.book().Now(id); exists {
 		return nil
 	}
 	d, directionOK := s.externalDirection(ctx, dest.Scope)
@@ -290,7 +293,7 @@ func authorizeExternalReview(ctx context.Context, it *record.InboxItem, session 
 		!inboxreconcile.MatchesReview(it.ExternalReview, it.ExternalAsked, it.Last, it.ExternalReviewGen, now) {
 		return errStaleInboxTurn
 	}
-	if err := inboxreconcile.CheckReviewDecision(it.ExternalReview, toolCallerMachine(ctx), session, in.ProcessingTurn, in.Kind == SuggestConclusion && !in.Handback,
+	if err := inboxreconcile.CheckReviewDecision(it.ExternalReview, toolCallerMachine(ctx), session, in.ProcessingTurn, in.Kind == record.SuggestConclusion && !in.Handback,
 		in.Summary, in.Recap, in.Note, it.Urgent, it.OwnerOK(), in.Outcome == "done" || it.Kind == "dm" || record.ItemOffers(it).CanReply == w.InboxOfferedTrue); err != nil {
 		return errSuggestion{err.Error()}
 	}

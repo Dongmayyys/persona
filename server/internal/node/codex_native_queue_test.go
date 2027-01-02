@@ -24,7 +24,7 @@ func TestCodexNativeQueueProjection(t *testing.T) {
 	n := remoteTestNode(t)
 	home := t.TempDir()
 	path := realPath(writeAppRollout(t, home, remoteRaw, t.TempDir(), time.Now()))
-	n.registerCodex(home, remoteRaw, path)
+	n.codexPool.Register(home, remoteRaw, path)
 	_, _ = connectRemoteFixture(t, n, home, "queue-owner", remoteRaw)
 	db := filepath.Join(home, "queue_1.sqlite")
 	sql := func(query string) {
@@ -59,7 +59,7 @@ func TestCodexNativeQueueProjection(t *testing.T) {
 	sql("ALTER TABLE queued_items RENAME TO unavailable_items")
 	check([]string{"same follow-up"}) // Failed inventory must preserve the last confirmed queue.
 	sql("ALTER TABLE unavailable_items RENAME TO queued_items")
-	queued, _, _, err := codexNativeQueueItemsIn(home, nil)
+	queued, _, _, _, err := codexNativeQueueItemsIn(home, nil)
 	if err != nil || !reflect.DeepEqual(queued[remoteRaw], []string{"same follow-up"}) {
 		t.Fatalf("reload = %v, %v", queued, err)
 	}
@@ -71,9 +71,9 @@ func TestCodexNativeQueueSurvivesUnavailableHomeAndRefresh(t *testing.T) {
 	sqlite := sqlite3WithJSON(t)
 	n := remoteTestNode(t)
 	home := realPath(t.TempDir())
-	n.configureCodex(proto.CodexConfig{Homes: []string{home}})
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{home}})
 	path := realPath(writeAppRollout(t, home, remoteRaw, t.TempDir(), time.Now()))
-	id := n.registerCodex(home, remoteRaw, path)
+	id := n.codexPool.Register(home, remoteRaw, path)
 	_, owner := connectRemoteFixture(t, n, home, "refresh-owner", remoteRaw)
 	db := filepath.Join(home, "queue_1.sqlite")
 	write := func(query string) {
@@ -88,7 +88,7 @@ func TestCodexNativeQueueSurvivesUnavailableHomeAndRefresh(t *testing.T) {
 	read := func(want []string) {
 		t.Helper()
 		pass := newListRound()
-		for _, row := range n.codexSessionsIn(map[string]bool{}, pass) {
+		for _, row := range (codexCLI{plainCLI{n}}).CodexSessionsIn(map[string]bool{}, pass) {
 			if row.SourceThreadID != remoteRaw {
 				continue
 			}
@@ -116,7 +116,7 @@ func TestCodexNativeQueueSurvivesUnavailableHomeAndRefresh(t *testing.T) {
 	queued := []string{"Keep queued across reload"}
 	read(queued)
 
-	probeEntered, releaseProbe := blockHomeProbe(n.codices.index, home)
+	probeEntered, releaseProbe := blockHomeProbe(n.codexPool.Index(), home)
 	<-probeEntered
 	t.Cleanup(releaseProbe)
 	unavailable = true
@@ -126,13 +126,13 @@ func TestCodexNativeQueueSurvivesUnavailableHomeAndRefresh(t *testing.T) {
 	write("DELETE FROM queued_items WHERE id='pending'")
 	read(queued)
 	releaseProbe()
-	n.codices.index.Invalidate(home)
+	n.codexPool.Index().Invalidate(home)
 	unavailable = false
 	read(nil)
 
-	owner.queues.RememberRevision(id, queued, "r1", time.Now())
+	owner.RememberQueue(id, threadOf(owner, remoteRaw), queued, "", 0)
 	read(queued)
-	if saved, ok := n.lastCodexRow(id); !ok || len(saved.Queued) != 0 || saved.Capabilities.QueueRevision != "" {
+	if saved, ok := n.codexPool.LastRow(id); !ok || len(saved.Queued) != 0 || saved.Capabilities.QueueRevision != "" {
 		t.Fatal("a connection's queue escaped into the native fallback")
 	}
 }
@@ -145,7 +145,7 @@ func TestCodexQueueExternalDeleteMarksWithdrawnAndFreesEcho(t *testing.T) {
 	n := remoteTestNode(t)
 	home := realPath(t.TempDir())
 	rollout := realPath(writeAppRollout(t, home, remoteRaw, t.TempDir(), time.Now()))
-	sid := n.registerCodex(home, remoteRaw, rollout)
+	sid := n.codexPool.Register(home, remoteRaw, rollout)
 	connectRemoteFixture(t, n, home, "withdraw-owner", remoteRaw)
 	db := filepath.Join(home, "queue_1.sqlite")
 	sql := func(q string) {
@@ -197,11 +197,11 @@ func TestCodexQueueExternalDeleteMarksWithdrawnAndFreesEcho(t *testing.T) {
 	}
 	_, _ = f.WriteString(`{"timestamp":"` + sentAt2.Add(time.Second).UTC().Format(time.RFC3339Nano) + `","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"user-msg-2","content":[{"type":"text","text":"delete me"}]}}}` + "\n")
 	_ = f.Close()
-	tf, err := n.file(sid)
-	if err != nil || n.refresh(sid, tf) != nil {
+	tf, err := n.files().Open(sid)
+	if err != nil || n.output().Refresh(sid, tf) != nil {
 		t.Fatalf("refresh: %v", err)
 	}
-	n.echoed(sid, tf, nil)
+	n.messages().Tag(sid, tf, nil)
 	if rec, ok := n.echoes.Record(sid, cidDeleted); !ok || rec.Line != "" || rec.Withdrawn.IsZero() {
 		t.Fatalf("withdrawn record must stay unmatched: %+v", rec)
 	}
@@ -230,7 +230,7 @@ func TestCodexQueueExternalDeleteMarksWithdrawnAndFreesEcho(t *testing.T) {
 	}
 	_, _ = f.WriteString(`{"timestamp":"` + lateAt.Add(time.Second).UTC().Format(time.RFC3339Nano) + `","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"user-msg-3","content":[{"type":"text","text":"slow flush"}]}}}` + "\n")
 	_ = f.Close()
-	if got := n.readEcho(t.Context(), sid, "cid-late").state; got != proto.EchoSeen {
+	if got := n.messages().Read(t.Context(), sid, "cid-late").State(); got != proto.EchoSeen {
 		t.Fatalf("late rollout readEcho = %q, want %q", got, proto.EchoSeen)
 	}
 	if rec, ok := n.echoes.Record(sid, "cid-late"); !ok || rec.Line == "" || !rec.Withdrawn.IsZero() {
@@ -252,7 +252,7 @@ func afterRestart(t interface{ Fatal(...any) }, rec transcriptindex.EchoRecord) 
 		t.Fatal(err)
 	}
 	n := &Node{}
-	n.restoreEchoes(back)
+	n.messages().Restore(back)
 	return n
 }
 
@@ -307,7 +307,7 @@ func TestMarkCodexQueuedWithdrawnFencedByCommitCallback(t *testing.T) {
 	if rec, ok := n.echoes.Record("s1", "cid-requeued"); !ok || !rec.Withdrawn.IsZero() {
 		t.Fatalf("rejected commit polluted echo record: %+v", rec)
 	}
-	n.notifyEcho(transcriptindex.EchoRecord{SessionID: "s1", ClientMsgID: "after"}) // in order: whatever came before it has arrived too
+	n.messages().Notify(transcriptindex.EchoRecord{SessionID: "s1", ClientMsgID: "after"}) // in order: whatever came before it has arrived too
 	waitFor(t, "the later notification", func() bool { return len(hub.got()) > 0 })
 	if got := hub.got(); len(got) != 1 || got[0].ClientMsgID != "after" {
 		t.Fatalf("rejected commit emitted echo notifications: %+v", got)

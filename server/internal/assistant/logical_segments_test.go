@@ -7,9 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory/logicalhistorytest"
@@ -21,11 +28,6 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"slices"
-	"strings"
-	"sync"
-	"testing"
-	"time"
 )
 
 func TestLogicalHistoryProjectsDatabaseAcrossSegmentsAndFrozenTail(t *testing.T) {
@@ -500,12 +502,12 @@ func TestLogicalRootTransportSurvivesItsPhysicalMachine(t *testing.T) {
 	physical.add("server", "Target")
 	physical.add("removed-source", "Source").away = true
 	logical := logicalTestDevices(physical, s)
-	if summary, ok := logical.Summary("removed-source"); !ok || !summary.Online || summary.Name != "Source" {
-		t.Fatalf("retained offline source hid active transport: %+v", summary)
+	if summary, ok := logical.Summary("removed-source"); !ok || summary.Online || summary.Reachable || summary.Name != "Source" {
+		t.Fatalf("retained offline source leaked online/reachable: %+v", summary)
 	}
 	for _, summary := range logical.List() {
-		if summary.ID == "removed-source" && !summary.Online {
-			t.Fatal("conversation inventory remained offline")
+		if summary.ID == "removed-source" && (summary.Online || summary.Reachable) {
+			t.Fatalf("offline physical root leaked online/reachable in inventory: %+v", summary)
 		}
 	}
 	if shown, ok := logical.Shown("removed-source"); !ok || !shown.Listed {
@@ -1270,7 +1272,7 @@ func TestLogicalPreDispatchRestoreFailureRecoversSourceAndUnsentQueue(t *testing
 
 func TestLogicalQueueSettlesSupervision(t *testing.T) {
 	s, _, st, _ := logicalPair(t, "codex")
-	msg := relayMsg{Tool: superviseTool, Text: "Task completed", OnceID: "relay-x", At: time.Now().UTC()}
+	msg := relay.Message{Tool: relay.SuperviseTool, Text: "Task completed", OnceID: "relay-x", At: time.Now().UTC()}
 	if err := s.tryDirectRelay(t.Context(), "server", "side-chat", &msg); err != nil || msg.DeliveryQueued {
 		t.Fatalf("supervision still awaiting confirmation: %v, %+v", err, msg)
 	}
@@ -1340,15 +1342,13 @@ func TestLogicalQueueRetryIgnoresRefreshedRoleAndDoesNotReplayAcceptedInput(t *t
 
 func TestLogicalInputIdentityDoesNotIncludeAutomaticRole(t *testing.T) {
 	first, err := marshalLogicalInput(t.Context(), DeviceSessionSend, map[string]any{"text": "same content", "client_msg_id": "same-id", "supervision_instructions": "old role"})
-	if err != nil {
-		t.Fatal(err)
+	second, err2 := marshalLogicalInput(models.WithRelayedSend(t.Context()), DeviceSessionSend, map[string]any{"text": "same content", "client_msg_id": "same-id", "supervision_instructions": "new role", models.NamedModelParam: false})
+	if err != nil || err2 != nil {
+		t.Fatalf("marshal failed: %v / %v", err, err2)
 	}
-	second, err := marshalLogicalInput(t.Context(), DeviceSessionSend, map[string]any{"text": "same content", "client_msg_id": "same-id", "supervision_instructions": "new role"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(first) != string(second) || strings.Contains(string(first), "role") {
-		t.Fatalf("automatic policy retained in input identity: %s / %s", first, second)
+	// Receipts an older manager wrote must still match, and the other way round.
+	if want := `{"method":"session.send","params":{"client_msg_id":"same-id","text":"same content"}}`; string(first) != want || string(second) != want {
+		t.Fatalf("input identity is %s / %s, want %s", first, second, want)
 	}
 }
 

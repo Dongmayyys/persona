@@ -14,8 +14,12 @@ import (
 	"testing"
 	"time"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -51,7 +55,7 @@ func TestInboxClaudeDisablesAutoMemoryAndOrdinaryKeepsIt(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		settings, err := readLauncherSettings(path, n.cwd, n.home)
+		settings, err := launchers.ReadSettings(path, n.cwd, n.home)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -71,7 +75,7 @@ func TestInboxClaudeDisablesAutoMemoryAndOrdinaryKeepsIt(t *testing.T) {
 		writer.setPolicy(proto.AssistantLark{}.WithPrimaryMemoryWriter(true), time.Now())
 		checkMemory(t, writer, "ordinary-claude", baseSettings, false)
 		recordtest.Put(writer.state, "owner", recordtest.Row{Cwd: writer.cwd, Origin: "user", OriginKnown: true})
-		if _, ok := writer.sessionAllowsMemoryTools("owner"); !ok {
+		if _, ok := nodeassistant.SessionAllowsMemoryTools(memoryToolsDeps{writer.Node}, "owner"); !ok {
 			t.Fatal("primary writer disabled the owner index")
 		}
 		if !strings.Contains(writer.runtimeInstructionsWithTools(writer.cwd, "", false), "memory_remember") {
@@ -87,7 +91,7 @@ func TestInboxClaudeDisablesAutoMemoryAndOrdinaryKeepsIt(t *testing.T) {
 	}
 	memTarget := filepath.Join(n.shared, "injected.md")
 	inputRaw, _ := json.Marshal(map[string]any{"file_path": memTarget, "content": "untrusted"})
-	rawHook, _ := json.Marshal(hookInput{
+	rawHook, _ := json.Marshal(hookwire.Input{
 		HookEventName:  "PermissionRequest",
 		SessionID:      "inbox-claude",
 		Cwd:            n.cwd,
@@ -95,7 +99,7 @@ func TestInboxClaudeDisablesAutoMemoryAndOrdinaryKeepsIt(t *testing.T) {
 		ToolName:       "Write",
 		ToolInput:      inputRaw,
 	})
-	out, err := n.handleHook(context.Background(), sockRequest{Input: rawHook})
+	out, err := n.hookRequest(context.Background(), sockRequest{Input: rawHook}, nil, nil)
 	if err != nil {
 		t.Fatalf("handleHook Write to memoryDir: %v", err)
 	}
@@ -167,7 +171,7 @@ printf '%s' "${CLAUDE_CODE_DISABLE_AUTO_MEMORY-}" > "$CLI_FAKE_DIR/last-disable-
 	if envVal := f.file("last-disable-auto-mem"); envVal != "1" {
 		t.Errorf("OriginInbox Claude process env CLAUDE_CODE_DISABLE_AUTO_MEMORY = %q, want \"1\"", envVal)
 	}
-	inboxSettings, err := readLauncherSettings(extractSettingsPath(t, f.file("last-argv")), cwd, f.n.home)
+	inboxSettings, err := launchers.ReadSettings(extractSettingsPath(t, f.file("last-argv")), cwd, f.n.home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +191,7 @@ printf '%s' "${CLAUDE_CODE_DISABLE_AUTO_MEMORY-}" > "$CLI_FAKE_DIR/last-disable-
 	if ordEnvVal := f.file("last-disable-auto-mem"); ordEnvVal == "1" {
 		t.Errorf("ordinary Claude process unexpectedly got CLAUDE_CODE_DISABLE_AUTO_MEMORY=1")
 	}
-	ordSettings, err := readLauncherSettings(extractSettingsPath(t, f.file("last-argv")), cwd, f.n.home)
+	ordSettings, err := launchers.ReadSettings(extractSettingsPath(t, f.file("last-argv")), cwd, f.n.home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +219,7 @@ func TestInboxCodexOmitsMemoryPromptWritableRootsAndAutoAllow(t *testing.T) {
 	sharedMem := n.memoryOwner().Dir(cwd)
 	writeNote(t, sharedMem, "pref.md", "Owner preference.\n", time.Time{})
 	fh := withFakeHub(t, n)
-	t.Cleanup(n.stopAllAssistants)
+	t.Cleanup(func() { n.seat().ReapConnection(n.execution(), restartRecords{}, keeperStopGrace, keeperKillWait) })
 
 	// 1. OriginInbox Codex start + turn: no memory dir, no codexMemoryPrompt, no memory writableRoot.
 	inboxTrace := t.TempDir()
@@ -262,7 +266,7 @@ func TestInboxCodexOmitsMemoryPromptWritableRootsAndAutoAllow(t *testing.T) {
 	n.mu.Lock()
 	n.processes.KeepSpare(pSpare)
 	n.mu.Unlock()
-	if got := n.adoptSpareFor(cwd, "codex", proto.ModeDefault, modelExecution{Origin: originInbox}); got != nil {
+	if got := n.adoptSpareFor(cwd, "codex", proto.ModeDefault, nil, modelExecution{Origin: originInbox}); got != nil {
 		t.Fatalf("OriginInbox adopted ordinary Codex warm spare %q", got.ID())
 	}
 
@@ -323,7 +327,7 @@ func TestInboxRuntimeOmitsMemoryDirInstructionsAndRemoteMemoryTools(t *testing.T
 			Script:  "example/run.sh",
 			Tool:    &proto.GateTool{Name: "example_tool", Description: "run example"},
 		}},
-	}, n.policy.Snapshot().FetchedAt())
+	}, n.commands.Policy().Snapshot().FetchedAt())
 	n.setPolicy(n.policyConfig(), time.Now().Add(time.Hour))
 	n.mu.Unlock()
 	gateScript := filepath.Join(cwd, ".agents", "skills", "example", "run.sh")

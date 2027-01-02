@@ -7,9 +7,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/limitwait"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/availability"
@@ -99,13 +104,13 @@ func (s *Service) settleRateLimitStop(ctx context.Context, c proto.Session, e db
 		// The task receipt waits for all its Agents. Tell the supervisor about
 		// this one through the existing stopped-worker handoff in the meantime.
 		key := fmt.Sprintf("rate-limit:%s:%s:%d", e.MachineID, e.SessionID, e.TurnAt.UnixMicro())
-		s.signal(superviseSignal{Todo: t.ID, Kind: sigIdle, Handoff: true, Key: key, Machine: e.MachineID, Session: e.SessionID,
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigIdle, Handoff: true, Key: key, Machine: e.MachineID, Session: e.SessionID,
 			Detail: rateLimitRecoveryText(s.lang(ctx))})
 	}
 	s.scheduleTaskTurnSettle(context.WithoutCancel(ctx), e.MachineID, e.SessionID) // a settle timer: disarmed by the stop (stopTasks)
 }
 
-func hasOtherTaskAgent(t Todo, machine, sid string) bool {
+func hasOtherTaskAgent(t todobook.Todo, machine, sid string) bool {
 	for _, a := range t.Agents {
 		if a.ReleasedAt == nil && a.DismissedAt == nil && (a.MachineID != machine || a.SessionID != sid) {
 			return true
@@ -138,7 +143,7 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 	switch w.On {
 	case proto.WaitTransient:
 		inbox, _, originErr := s.inboxSessionInfo(ctx, machine, c)
-		_, linked := s.todos.activeTodo([2]string{machine, c.SessionID})
+		_, linked := s.book().ActiveTodo([2]string{machine, c.SessionID})
 		if originErr || !sw.transientOn() || !turnrecovery.OwnsTransientRetry(c, inbox, linked) {
 			w.Line = stoppedTransientLine(l, c, w.Wait, false)
 			clearWorkWake(e)
@@ -240,7 +245,7 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 		return
 	}
 	if w.Closeout != nil && w.Link == nil { // supervisor holds it (#13191) or background work runs (#35740): no generic card
-		t, open := s.todos.activeTodo([2]string{machine, c.SessionID})
+		t, open := s.book().ActiveTodo([2]string{machine, c.SessionID})
 		if cardpolicy.CloseoutOwnerCardSuppressed(w.Closeout, w.Link, open && t.Supervision != nil && t.Supervision.Supervisor != "", runningInBackground(c) > 0) {
 			return
 		}
@@ -345,18 +350,18 @@ func (s *Service) brokenModelSession(machine, sid string) (proto.Session, string
 
 // canHandoffBrokenModel reports whether ix's session has a broken model route whose
 // open Todo has active supervision able to accept a handoff signal.
-func (s *Service) canHandoffBrokenModel(ctx context.Context, ix proto.Interaction) (Todo, proto.Session, bool, bool) {
+func (s *Service) canHandoffBrokenModel(ctx context.Context, ix proto.Interaction) (todobook.Todo, proto.Session, bool, bool) {
 	sess, _, broken := s.brokenModelSession(ix.MachineID, ix.SessionID)
 	if !broken {
-		return Todo{}, proto.Session{}, false, false
+		return todobook.Todo{}, proto.Session{}, false, false
 	}
-	t, open := s.todos.activeTodo([2]string{ix.MachineID, ix.SessionID})
+	t, open := s.book().ActiveTodo([2]string{ix.MachineID, ix.SessionID})
 	if !open || t.Supervision == nil {
-		return Todo{}, sess, false, true
+		return todobook.Todo{}, sess, false, true
 	}
-	probe := superviseSignal{Todo: t.ID, Kind: sigIdle, Handoff: true}
+	probe := supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigIdle, Handoff: true}
 	if !s.supervisionAllowed(ctx, probe) || s.reporterStopped(ctx, t.Origin) {
-		return Todo{}, sess, false, true
+		return todobook.Todo{}, sess, false, true
 	}
 	return t, sess, true, true
 }
@@ -375,9 +380,9 @@ func (s *Service) handoffBrokenModelAnswer(ctx context.Context, ix proto.Interac
 	sum := sha256.Sum256([]byte(summary))
 	key := "model_route_answer|" + ix.ID + "|" + hex.EncodeToString(sum[:6])
 	detail := fmt.Sprintf("用户在模型不可用卡片回复了替换指示（未发给失效会话 %s/%s，原错误：%s）：%s。请由你切换可用模型或新建替换会话继续处理。", ix.MachineID, short(ix.SessionID), clip(oneLine(sess.TurnError), 160), clip(oneLine(summary), 300)) // i18n-ignore: supervisor prompt
-	sig := superviseSignal{
+	sig := supervisequeue.Signal{
 		Todo:    t.ID,
-		Kind:    sigIdle,
+		Kind:    supervisequeue.SigIdle,
 		Key:     key,
 		Handoff: true,
 		Machine: ix.MachineID,
@@ -580,12 +585,12 @@ func (s *Service) workAnswerCommit(ctx context.Context, id string, r proto.Resol
 			notice := workT(s.lang(fctx), "answer_delivery_failed", i18n.Args{
 				"card": ix.ID, "session": ix.SessionTitle, "error": clip(oneLine(err.Error()), 300),
 			})
-			msg := relayMsg{OnceID: "work-answer-failed:" + ix.ID, From: workCardTool, FromTitle: ix.SessionTitle,
+			msg := relay.Message{OnceID: "work-answer-failed:" + ix.ID, From: workCardTool, FromTitle: ix.SessionTitle,
 				Tool: workCardTool, Text: notice, At: time.Now().UTC(), Internal: true}
 			if _, qerr := s.queueRelayDurable(to, msg); qerr != nil {
 				s.logf("work card %s: could not record delivery failure notice: %v", ix.ID, qerr)
 			} else {
-				s.drainAfter(s.conversationMachine(fctx, to, ""), to, 0)
+				s.relays.ArmDrain(s.conversationMachine(fctx, to, ""), to, 0)
 			}
 		}
 		cancel()

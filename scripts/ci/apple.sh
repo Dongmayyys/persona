@@ -250,6 +250,7 @@ if [ "$LANE" = all ] || [ "$LANE" = ios ] || [ "$LANE" = packages ]; then
   ci_run 'PersonaSettings unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaSettings" --scratch-path "$SPM/PersonaSettings" -Xswiftc -warnings-as-errors
   ci_run 'PersonaChat unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaChat" --scratch-path "$SPM/PersonaChat" -Xswiftc -warnings-as-errors
   ci_run 'PersonaAssistant unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaAssistant" --scratch-path "$SPM/PersonaAssistant" -Xswiftc -warnings-as-errors
+  ci_run 'PersonaDesign unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaDesign" --scratch-path "$SPM/PersonaDesign" -Xswiftc -warnings-as-errors -Xswiftc -strict-concurrency=complete
   ci_run 'PersonaIntegrations unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaIntegrations" --scratch-path "$SPM/PersonaIntegrations" -Xswiftc -warnings-as-errors
   ci_run 'TasksKernel unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/TasksKernel" --scratch-path "$SPM/TasksKernel" -Xswiftc -warnings-as-errors
   ci_run 'PersonaNavigationSchedules unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaNavigationSchedules" --scratch-path "$SPM/PersonaNavigationSchedules" -Xswiftc -warnings-as-errors
@@ -461,28 +462,44 @@ fi
     printf "%s\n" "{\"unavailable\":\"observer did not complete; no memory-pressure verdict\"}" > "$watch_log/final.pending"
     mv "$watch_log/final.pending" "$watch_log/final.json"
     printf "%s\n" "observer incomplete; bounded unavailable final evidence only" > "$watch_log/observer.status.txt"
+    watcher=""
+    build=""
+    stop_watcher() {
+      local code=$?
+      local immediate="${1:-0}"
+      trap - EXIT TERM INT
+      [ -n "$watcher" ] || watcher="${!:-}"
+      if [ -n "$watcher" ]; then
+        : > "$watch_log/stop"
+        if [ "$immediate" = 0 ]; then
+          # A short stop drain covers normal completion. On TERM/INT, run.py is
+          # already counting down its SIGKILL grace window, so reap immediately.
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            kill -0 "$watcher" 2>/dev/null || break
+            sleep 0.05
+          done
+        fi
+        kill -KILL "-$watcher" 2>/dev/null || true
+        kill -KILL "$watcher" 2>/dev/null || true
+        wait "$watcher" || true
+      fi
+      if [ "$immediate" != 0 ]; then
+        [ -n "$build" ] || [ "${!:-}" = "$watcher" ] || build="${!:-}"
+        if [ -n "$build" ]; then
+          wait "$build" || true
+        fi
+      fi
+      exit "$code"
+    }
+    trap "stop_watcher 0" EXIT
+    trap "stop_watcher 1" TERM INT
     python3 "$ci_root/scripts/ci/apple_build_watch.py" \
       --output "$watch_log" --stop "$watch_log/stop" --seconds "$seconds" \
       --derived-data "$output/ios-tests" &
     watcher=$!
-    stop_watcher() {
-      local code=$?
-      trap - EXIT TERM INT
-      : > "$watch_log/stop"
-      # A short stop drain covers normal completion. The observer reaper bounds
-      # final collection and kills its detached process group if needed.
-      for _ in 1 2 3 4 5 6 7 8 9 10; do
-        kill -0 "$watcher" 2>/dev/null || break
-        sleep 0.05
-      done
-      if kill -0 "$watcher" 2>/dev/null; then
-        kill -KILL "-$watcher" 2>/dev/null || kill -KILL "$watcher" 2>/dev/null || true
-      fi
-      wait "$watcher" || true
-      exit "$code"
-    }
-    trap stop_watcher EXIT TERM INT
-    "$@"
+    "$@" &
+    build=$!
+    wait "$build"
   ' -- "$CI_ROOT" "$OUTPUT" "$BUILD_SECONDS" "${IOS_COMMON[@]}" \
     -destination 'generic/platform=iOS Simulator' ARCHS="$(uname -m)" ONLY_ACTIVE_ARCH=YES "${IOS_BUILD_SPEED[@]}" \
     "${IOS_UNIT_SELECTION[@]}" build-for-testing

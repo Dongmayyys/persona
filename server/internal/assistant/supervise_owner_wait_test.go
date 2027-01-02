@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -90,8 +91,8 @@ func TestReopenedTerminalNeedsUserGoesToTheSupervisor(t *testing.T) {
 func TestLegacyPendingOwnerPushIsNeverSent(t *testing.T) {
 	s, f := newQuietService(t)
 	work := time.Now().UTC()
-	putTodo(s, Todo{ID: "legacy-pending", Title: "旧版待推送", Origin: "box/s1",
-		Supervision: &Supervision{Supervisor: "box/s1", State: todobook.ReviewNeedsUser, Waits: &OwnerWait{Work: work, At: work, Reason: "需要用户本人处理", PushPending: true}}})
+	putTodo(s, todobook.Todo{ID: "legacy-pending", Title: "旧版待推送", Origin: "box/s1",
+		Supervision: &todobook.Supervision{Supervisor: "box/s1", State: todobook.ReviewNeedsUser, Waits: &todobook.OwnerWait{Work: work, At: work, Reason: "需要用户本人处理", PushPending: true}}})
 	setSettings(t, s, func(v *Settings) { v.Main = "" })
 	s.settingsChanged(context.Background())
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
@@ -241,10 +242,10 @@ func TestLateOwnerWaitDoesNotOverwriteTerminalReview(t *testing.T) {
 			s, _, todo := newSupervisedService(t)
 			s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 			work := time.Now().Add(-time.Minute).UTC()
-			if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
+			if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool {
 				v.State = verdict
 				v.Waits = nil
-				v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: verdict})
+				v.Reviews = append(v.Reviews, todobook.TaskReview{At: time.Now().UTC(), Verdict: verdict})
 				return true
 			}); err != nil {
 				t.Fatal(err)
@@ -257,7 +258,7 @@ func TestLateOwnerWaitDoesNotOverwriteTerminalReview(t *testing.T) {
 				t.Errorf("the late judgment replaced the terminal ledger: %+v", current.Supervision)
 			}
 			s.supervise.mu.Lock()
-			_, signalled := s.supervise.pending[todo.ID+"|"+sigIdle]
+			_, signalled := s.supervise.pending[todo.ID+"|"+supervisequeue.SigIdle]
 			s.supervise.mu.Unlock()
 			if signalled {
 				t.Error("the rejected owner wait emitted an idle signal")
@@ -278,9 +279,9 @@ func TestLateOwnerWaitDoesNotOverwriteTerminalReview(t *testing.T) {
 func TestOwnerWaitAfterReopenedWorkIsNotSuppressedByAnOlderReview(t *testing.T) {
 	s, _, todo := newSupervisedService(t)
 	work := time.Now().UTC()
-	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewAccepted
-		v.Reviews = append(v.Reviews, TaskReview{At: work.Add(-time.Hour), Verdict: todobook.ReviewAccepted})
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: work.Add(-time.Hour), Verdict: todobook.ReviewAccepted})
 		return true
 	}); err != nil {
 		t.Fatal(err)

@@ -8,6 +8,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
@@ -20,8 +23,6 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"net/http"
-	"time"
 )
 
 const (
@@ -230,7 +231,7 @@ func (s *Component) clearDirection(ctx context.Context, id string, p assistantwi
 	if p.MachineID != s.platform.Settings(ctx).MachineID || !s.DirectionClearEligible(ctx, id) {
 		return clearRefusal(ctx, out, clearIneligible), nil
 	}
-	c, err := s.host.LogicalConversation(ctx, st, rootMachine, id)
+	c, err := s.physicalLogicalConversation(ctx, st, rootMachine, id)
 	if err != nil {
 		return out, err
 	}
@@ -317,7 +318,7 @@ func (s *Component) clearDirection(ctx context.Context, id string, p assistantwi
 		return clearRefusal(ctx, out, clearStoredCode(string(state.Reason))), nil
 	} else if todoruntime.BackgroundRunning(row) {
 		return clearRefusal(ctx, out, string(assistantwire.SegmentBackground)), nil
-	} else if row.Starting || len(row.Queued) > 0 || (row.Compaction != nil && row.Compaction.State == proto.CompactionRunning) {
+	} else if row.Starting || proto.HasQueuedInput(row) || (row.Compaction != nil && row.Compaction.State == proto.CompactionRunning) {
 		return clearRefusal(ctx, out, assistantwire.CodeConversationBusy), nil
 	}
 	exec := models.ExecutionNow(machine, row, c)

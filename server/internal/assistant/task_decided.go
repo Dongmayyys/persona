@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
@@ -36,9 +37,6 @@ func relayedDecisionRef(ctx context.Context) SessionRef {
 // (checkDecided), and the tool's reply says so. Option "" is the owner's own words, with a verified quote (#33302).
 
 func manualDecisionError(a *acceptance.Ask, label string) error {
-	if a.IsFindingDrop() {
-		return errFindingDropOwnerRequired
-	}
 	// Free text cannot distinguish a decline from an attempt to grant execution.
 	for _, option := range a.Options {
 		if option.GrantsExecute && (label == "" || label == option.Label) {
@@ -68,11 +66,11 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return "", err
 	}
-	t, ok := s.todoNow(a.TodoID)
+	t, ok := s.book().Now(a.TodoID)
 	if !ok {
 		return "", fmt.Errorf("no task %q", a.TodoID)
 	}
-	supervisor := cmp.Or(supervisorOf(t), t.Origin)
+	supervisor := cmp.Or(todobook.SupervisorOf(t), t.Origin)
 	// The main conversation (where the owner talks), or the task's supervisor, as for task_scope.
 	if supervisor != self && !s.isMain(ctx, self) && !s.backgroundSupervises(ctx, self, t) {
 		return "", fmt.Errorf("task %s is supervised by another conversation: record the owner's answer from the main conversation or its supervisor", t.ID)
@@ -83,11 +81,11 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 		if err != nil {
 			return "", err
 		}
-		if quote == nil || quoteExcerpt(quote.Text, oneLine(a.Said)) == "" {
+		if quote == nil || relayfold.QuoteExcerpt(quote.Text, oneLine(a.Said)) == "" {
 			return "", errors.New("said must quote the owner's verified message")
 		}
 		s.keepQuote(ctx, self, *quote)
-		proof.SourceMessage = ownerChatDecisionPrefix + quoteReference(quote)
+		proof.SourceMessage = ownerChatDecisionPrefix + quote.Reference()
 	}
 	ctx = context.WithValue(ctx, ownerChatDecisionContextKey{}, proof)
 	// The decision it answers: a recurring check's goes to the supervisor, not the Agent (checkDecided), and the reply
@@ -106,7 +104,7 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 		}
 	}
 	if ok && asked.Check == "" && decisionformat.EndsTask(a.Option) && decisionformat.EndsTask(a.Said) &&
-		slices.ContainsFunc(asked.Options, func(option DecisionOption) bool { return option.Label == a.Option }) {
+		slices.ContainsFunc(asked.Options, func(option todobook.DecisionOption) bool { return option.Label == a.Option }) {
 		return s.cancelFromChatDecision(ctx, t, asked, machine, self, a.Option, a.Said)
 	}
 	var result acceptResult
@@ -161,7 +159,7 @@ func (s *Service) toolTaskDecidedUserCheck(ctx context.Context, machine, self, i
 	policy := s.settings(ctx).Permissions.SavedPolicy()
 	turn := s.accept.BeginTurn(id)
 	defer turn.End()
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	asked, askOK := s.accept.Ask(id)
 	closed := ok && t.DoneAt != nil // its review or the auto-judge closed it; the round may still wait (acceptAskEndedForPolicy)
 	if !ok || !closed && t.Supervision.StateOf(t) != todobook.ReviewUserCheck ||
@@ -223,10 +221,10 @@ func (s *Service) decisionToldLocked(ctx context.Context, id, label, machine, se
 	if err := manualDecisionError(a, label); err != nil {
 		return acceptResult{}, err
 	}
-	if label != "" && !slices.ContainsFunc(a.Options, func(o DecisionOption) bool { return o.Label == label }) {
+	if label != "" && !slices.ContainsFunc(a.Options, func(o todobook.DecisionOption) bool { return o.Label == label }) {
 		return acceptResult{}, errDecisionOption
 	}
-	t, _ := s.todoNow(id)
+	t, _ := s.book().Now(id)
 	completeDismissal, err := s.dismissals.Answering(ctx, t.ID, currentDecisionReview(t))
 	if err != nil {
 		return acceptResult{}, err
@@ -261,7 +259,7 @@ func (s *Service) answerDecisionWords(ctx context.Context, id, asked, said strin
 	turn := s.accept.BeginTurn(id)
 	defer turn.End()
 	st := s.todoDB()
-	if t, ok := s.todoNow(id); st != nil && ok {
+	if t, ok := s.book().Now(id); st != nil && ok {
 		_, result, err := s.answerDecisionTextLocked(ctx, st, t, asked, said, true)
 		return result, err
 	}

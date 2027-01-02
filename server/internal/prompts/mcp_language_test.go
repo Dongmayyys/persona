@@ -51,6 +51,7 @@ func TestMCPLegacyBytes(t *testing.T) {
 	// The assistant's meeting bookings from the chat (#34156).
 	newTools = append(newTools, meetingBookingTools...)
 	newTools = append(newTools, "remain_silent", "change_look", "avatar_expression", "task_dispatch", "agent_send_advanced", "space_local_review", "meeting_artifacts", "meeting_read_doc", "channel_reply", "workspace_fork", "memory_remember", "outbound_doc_prepare")
+	newTools = append(newTools, "skydive_control", "skydive_mode")
 	for _, name := range newTools {
 		if _, exists := expected[name]; exists {
 			t.Fatalf("%s is not a legacy tool", name)
@@ -192,6 +193,10 @@ func TestMCPWorkspaceProgressGoldens(t *testing.T) {
 
 var workspaceOKRTools = []string{
 	"workspace_okr_get",
+	"workspace_okr_save",
+	"workspace_okr_note",
+	"workspace_metrics_save",
+	"workspace_metrics_record",
 }
 
 func TestMCPWorkspaceOKRGoldens(t *testing.T) {
@@ -517,7 +522,7 @@ func TestListScopeSchemaAndBudget(t *testing.T) {
 
 // Pin the contract including both watch bounds, independent of localized guidance.
 func TestTaskReviewSchemaContract(t *testing.T) {
-	const want = "44bb0e118a79feb633672384b4cb0b1855501d3fb5df9d43449cbac50cc4ee63"
+	const want = "04787a19c065cdd6aebf28103f1b0c0d45d69768dce346afc757f6fdc7cca0bf"
 	var strip func(any)
 	strip = func(v any) {
 		switch x := v.(type) {

@@ -6,7 +6,7 @@ import { splitInlineTrailer } from "./inline-mentions";
 // words before the next message as the answer.
 
 import { t } from "../i18n";
-import { errorSignature, CONTEXT_STALLED_CODE, CONTEXT_TOO_LONG_CODE, IMAGE_LIMIT_CODE, MEDIA_BUDGET_CODE, isRetryText, parseAPIError, parseRetryAPIError, type APIErrorInfo } from "./api-errors";
+import { errorSignature, ACCOUNT_RESTRICTED_CODE, CONTEXT_STALLED_CODE, CONTEXT_TOO_LONG_CODE, IMAGE_LIMIT_CODE, MEDIA_BUDGET_CODE, isRetryText, parseAPIError, parseRetryAPIError, type APIErrorInfo } from "./api-errors";
 import { compactionNotice, foldCompactions, isCompaction, isCompactionCommand, isStandaloneCompaction } from "./compaction";
 import { roundClass, roundLocked, type RoundClasses, type RoundLocks } from "./background-fold";
 import { engineSwitchOf, type EngineSwitch } from "./engine-switch";
@@ -65,6 +65,7 @@ export interface UserMessage {
   inlineTrailer?: string;
   images: Item[];
   queued?: boolean;
+  deleteOnly?: boolean;
   ts?: string;
   contexts: Context[];
   /** Sent by another Claude session (cross-session messaging): its name. */
@@ -1017,7 +1018,13 @@ export interface ForegroundTurn {
 export function foregroundTurnOf(seg: Segment | undefined): ForegroundTurn | undefined {
   if (!seg) return undefined;
   const boundary = seg.foregroundBoundary;
-  if (!boundary) return { input: seg.user, steps: seg.steps, answer: seg.answer };
+  if (!boundary) {
+    const answer = seg.answer;
+    // A non-empty thinking block after the answer means the turn is still live in the same segment.
+    const answerSettled = Boolean(answer && !seg.steps.some((step) =>
+      step.kind === "thinking" && step.item.text?.trim() && blockOrder(step.item, answer) > 0));
+    return { input: seg.user, steps: seg.steps, answer: answerSettled ? answer : undefined };
+  }
 
   const steps = seg.steps.filter((step) => blockOrder(step.kind === "tool" ? step.use : step.item, boundary) > 0);
   const firstWork = steps.find((step) => step.kind === "tool" || step.kind === "thinking");
@@ -2372,9 +2379,9 @@ export function withSessionTurnError(
     if (sameErrorInfo(terminal.line.info, parsed)) return lines;
   }
   let transient = parsed.transient;
-  if (kind === "unrecoverable" || kind === "user" || code === "compaction_sealed" || code === MEDIA_BUDGET_CODE || code === IMAGE_LIMIT_CODE || code === CONTEXT_TOO_LONG_CODE) {
+  if (kind === "unrecoverable" || kind === "user" || code === "compaction_sealed" || code === ACCOUNT_RESTRICTED_CODE || code === MEDIA_BUDGET_CODE || code === IMAGE_LIMIT_CODE || code === CONTEXT_TOO_LONG_CODE) {
     transient = false;
-  } else if (kind === "transient" || kind === "no_output") {
+  } else if ((kind === "transient" || kind === "no_output") && parsed.transient !== false) {
     transient = true;
   }
   const reason = kind === "no_output" && parsed.reason === t("lib-api-errors.failed") ? raw : parsed.reason;

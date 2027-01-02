@@ -1,5 +1,9 @@
 # Lessons: testing and validation
 
+- Passing the token examples did not show that the readers disagreed at `1005` and `Int64.max` (#52479).
+  Send integer request text to every reader before parsing it in JavaScript: converting it to `Number` can move a
+  value across a decimal rounding boundary before the formatter runs. Check ties on both sides of zero.
+
 - In a `synctest` bubble, a goroutine waiting for a mutex keeps virtual time from advancing (#50413).
   If the lock holder needs a timer, even its context deadline cannot fire. For offline fleet reads, load
   preferences as `fleetStart` does so background retries do not compete for `sentMu` during a timed store read.
@@ -261,6 +265,11 @@
 - A web test that waits a fixed number of `act` turns can still lose to a lazy chunk (2026-11-10, #2874). `RelayAccounts.test` pushed an account's page whose first item is a header, drawn by the `CodeViews` chunk under `lazyPage`; its first draw waits for a dynamic import, and under Vitest even importing a module that is already loaded takes event-loop turns, not just microtasks (2 to 8 `setImmediate` turns in three quiet runs). In one of three loaded full-suite runs that outlasted `settle`'s eight `act` turns and the header was missing; delaying the chunk by 300 ms failed the test every time. Load the chunks first with `beforeAll(() => loadPages(), 60_000)` (as `CodeViews.test` and `ime-enter.test` do), or wait for what the test looks for, rather than adding turns. When a mocked lazy module is the boundary, delaying its real factory makes the gap deterministic; await that import inside `act` and then assert the mounted element with a bounded wait, so module resolution does not escape `act` (#7156).
 
 - When most of a web test file fails with an empty host and React logs `overlapping act() calls`, fix the first case that timed out, not the blank ones (2026-12-15, #32679). Vitest moves on after a timeout but leaves the case's body running. Its pending `await act(…)` overlaps the next case's, and React 19 keeps the act scope in module-level state (`actScopeDepth`, `actQueue`): after the overlap the depth never returns to 0, so no later render in the file is flushed. On Windows, `Machines.test` failed 33 of 36 cases with `expected '' to contain …` behind one case that opened the computer page and six lazy tool panels cold (7–39 s alone with the limit lifted). Load such chunks in a `beforeAll` with its own budget. Import the modules the cases open rather than calling `loadPages()` when the file's graph registers far more pages than they need (155 there).
+
+- Random web shard failures had two causes, told apart by how long the failing case took (2027-01-01, #52631).
+  - **About 15 s (`Test timed out in 15000ms`): the whole shard paused.** No worker finished a test for 10 to 48 seconds, while a test that loaded nothing kept its normal speed. The host's ext4 journal was full, and every call that had to write waited in `__jbd2_log_wait_for_space`, with no CPU throttling. Two kinds of call do that in a test run. One creates a file or folder: Vitest's `forks` pool makes a temporary file for each module, and each new worker made the compile cache's folder. The other is **the first read of a file since checkout**: under `relatime` Linux then updates its access time, which is a write. In a probe on the shards, creating a file and a first read both took up to 48 s, while in the same pauses a repeated read, or a first read with `O_NOATIME`, never took more than 21 ms. So `readFileSync` of a small JSON file alone can time a test out. Look for a gap in the log's timestamps before blaming the test that timed out. `Timeout terminating … worker` in the log is the same pause: a process waiting for the disk cannot be killed until the wait ends.
+  - **Milliseconds, or 1 s in `vi.waitFor`: the test raced the first load of a lazy part.** It passes when another file in the shard loaded that part earlier. Shards are balanced by file size, so an unrelated edit can take that file away, and the test then fails run after run. Delaying only the modules first requested after the tests began reproduced each of these failures with CI's own message; slowing the CPU often did not. Import the lazy parts a file's cases draw in `beforeAll(..., 60_000)`. For the sidebar, `beforeAll(loadSidebarParts, 60_000)` (`web/src/test/sidebar-parts.ts`) loads the parts it draws.
+  - A preload can show what a test relied on. In `ChatView.draft-refusal`, the first `textarea` on the page was the composer's only until the waiting card's chunk arrived. Name the element the test means.
 
 - When a web test fakes first-screen deadlines, leave Node's `setImmediate` on the real clock because React's async `act` caches it on first use and can keep waiting on the old fake clock after timer restoration.
 
@@ -551,6 +560,10 @@ Gradle then called the tests up to date and skipped them. A deliberately broken 
 
 **To check the setup**, break one rule on purpose and confirm the binding tests fail before trusting them.
 
+Run `scripts/ci/core.sh` and `:core:rustcore:test` serially in a checkout (#51759). The Gradle host build writes to
+the same Cargo debug directory. Cargo can finish linking the tests, then rustdoc can lose an `--extern` library
+while the other build replaces it. A missing JNI rlib at that point does not necessarily mean a missing dependency.
+
 ## Linux shows a child still in exec with an empty environment (2026-12-08, #25627)
 
 `exec.Cmd.Start` returns once the child has started its `exec`, not once it has finished: on Linux, for some
@@ -592,7 +605,7 @@ What a hit would save, measured the same day with the build already cached (110 
 guard packages check-fast runs on every server change took 12 s uncached and 1 s cached, and its guard tests 10 to
 14 s uncached. Only packages the change did not reach can hit at all: the edited package and every package that imports
 it get a new test binary and run again. Caching also changes the run itself: `go test` passes `-test.testlogfile` only
-when the result may be cached, and the Office generator tests (now in `server/extensions/office`) failed only in that mode, because a test that lowered the file size
+when the result may be cached, and the Office generator tests (now in `extensions/office`) failed only in that mode, because a test that lowered the file size
 limit also cut off that log (#8962, fixed by #8968).
 
 - Keep `-count=1` in every command whose result is reported as verification, and in any new entry point. A plain
@@ -805,6 +818,116 @@ A new `schema/wire` definition's name must be new in every language the schema g
 Run `scripts/ci/wire_types_ratchet.py` alongside the generator and fixture checks for new Go wire fields (#29753).
 The model reset fixture passed with `true`, `false` and `null` while the merge gate rejected the generated `*bool`.
 Reference a named `x-tristate` boolean from the nullable field to keep the closed Go type and the same JSON values.
+
+## Compare the common contract and known policy differences separately (#52421)
+
+An offline link check needs the same fake resolver as the Go fixture. The node blocks more metadata addresses
+than Web, and the client title tables cover different routes. Compare every shared row, then pin each reader's
+result on the disagreement cases too. In particular, the node applies simple lowercase before IDNA. Using full
+lowercase for a dotted capital I can add a combining dot and change a metadata block to a public result.
+
+## Check the bits when replaying a binary float (#52866)
+
+JSON equality alone cannot tell a negative zero from a positive one. For scroll records, compare the canonical
+bytes too: the three reserved bytes reset to zero, but both finite deltas keep their exact bits. Swift passes
+non-finite values through while the node refuses them. Test both readers before comparing Rust with the node.
+
+## Keep an ordinary message distinct from a failed native call (#52502)
+
+An unrecognized transcript line returns the four JSON bytes `null`. Compare the complete parsed value, but first
+assert that the C buffer or JNI string is present. In the ArkTS decoder, only `undefined` asks for a fallback.
+Replaying a known user line with a fallback that fails the test catches accidental `null` coalescing.
+
+## Compare slot and time values as numbers, not JSON spellings (#52893)
+
+The reference can write a depth as `2` and the same coordinate as `2.0`. Compare numeric leaves within the
+fixture tolerance while still checking key sets, array order and types. Check rounding thresholds separately:
+`119.99999999999999` seconds can become `120` in a default JSON decoder. Parse the original number in the
+projection and feed the published JSON straight into the display reader to catch a one-minute jump.
+
+## Check the full offline reply and measure the actual bytes (#52938)
+
+`ResolveInfo` returns a sparse map on an archive overlay but serializes a `proto.Session` on RPC failure.
+Checking just the archive flag and IDs misses the required scalars and zero times in that snapshot. Compare
+both complete bodies against the Go reader. For a byte-limited binding, pad a valid multilingual request
+using its UTF-8 size, not the JVM string length; otherwise even the supposed at-limit control can be over budget.
+
+## Compare frame bytes separately from the projected message (#53038)
+
+An unknown link message projects only its type code. A fixed example payload can pass the shared case but
+lose every other unknown body. Vary the opaque bytes and supply them separately when testing the encoder.
+For JSON measurements, an internally tagged enum can round a number before the field decoder sees it.
+Read the original token before that step and compare the result through the other client's real decoder.
+
+## Test overlapping measurement windows and unread samples (#53105)
+
+The shared tier fixtures cover a single keyframe's wake. Add two keyframes with a shorter second wake and a
+frame one microsecond beyond it: only the Web reader includes that frame in the 95th percentile. Accumulate
+257 bursts before reading twice, too. Apple keeps the newest 256, Web returns all 257, and both drain on read.
+Keep those distinctions separate from agreement on the original fixtures.
+
+## Compare the preview offer before browser parsing (#53351)
+
+The node validates the page with a resolver that never looks up names. A private IP literal needs consent;
+a DNS name has no resolved address at this stage. The client link classifier deliberately treats local names
+more strictly. Share the literal and metadata checks, not the final classification. Compare the raw fields to
+the node first, then pass the event to the Web parser. For example, Go 1.27 accepts a stray closing bracket
+in a DNS name, while the Web URL parser rejects it. Assert both outcomes. Neither result authorizes navigation.
+
+## Exercise the generated Node-API callbacks without changing device registration (#53152)
+
+A host helper checks computation but not the addon's argument conversion. In a Linux link of the OHOS binding,
+the constructor passes a registration descriptor and name that live only until it returns. Node can use them
+later, crashing before it reaches any projection. In the isolated Linux test link, retain both until exit and
+forward the original descriptor's callback to Node's registration API. Never ship the host wrapper or count
+this pass as a device run. See `native/app-core/tests/snapshot_napi.sh`.
+
+## Keep map source settings distinct from client hints (#52982)
+
+`max_zoom: 0` selects the default upper bound in a manager configuration but means zoom zero in a hub reply.
+Feed both readers the same edge values. Check the original decimal spelling before applying the Web integer
+predicate: a JSON decoder rounding `0.9999999999999999` to `1` turned an invalid zoom hint into a valid limit.
+For coordinate transforms, compare the inclusion decision as well as both axes on either side of every box.
+
+## Compare Unicode versions on both sides of normalization (#53189)
+
+The locked NFKC table uses Unicode 18, the category table uses 16 and the Go reader uses 17. Updating only the
+letter and digit filter misses a newer compatibility character that NFKC already turned into a familiar letter.
+Check both standalone scalars and a base followed by a newer mark and an accent: an unassigned scalar must
+still break composition. Include the 30-nonstarter boundary when comparing with Go's stream-safe normalizer.
+
+Check stripped library sizes as well as exports. Two host readers without new dependencies still grew the
+Android Release exception table. Excluding the readers themselves at compile time, not just the C and JNI
+wrappers, kept the shipped libraries unchanged.
+
+## Separate three different kinds of negative answers (#53266)
+
+A rejected person link returns JSON `null`, a visible round returns a JSON empty string, and an unchanged
+preset returns an empty list of changes. None is a binding failure. Assert the raw result is present before
+decoding and make a fallback fail the test on these inputs. Also compare previews as typed values: Go omits
+the payload of `false` while the fixture spells it out. A missing stored setting has no `before` at all.
+
+Keep receipt tokens raw until the field's required type is known. With the raw-value feature, decoding a
+nested object to a generic JSON value can reinterpret its first key as a serialization marker and turn an
+object into `true`. An internal-action flag must be a literal boolean, never that object.
+
+## Stream a large projection batch into Node (#52648)
+
+A Rust test can fill the stdin pipe while sending thousands of JSON cases. On Node 24 the synchronous
+`readFileSync(0)` reader failed with `EAGAIN` between writes. Read the complete batch with
+`await json(process.stdin)` from `node:stream/consumers`, then compare the result count as well as every row.
+
+## Check the JSON shape of a Rust enum, not just its vocabulary (#52322)
+
+Serde can decode `{"question":null}` as a unit variant even when the contract requires the string `"question"`.
+Decode the string before matching the enum and test both forms. Otherwise a malformed interaction can gain actions.
+
+## Compare page identity separately from a Desktop route (#52246)
+
+A missing `route` in the deep-link fixture makes no assertion about Desktop. For example, a Live Activity row
+names a session without a route expectation, but Desktop still builds a route for it. Check the complete page
+first, then the pinned routes and refusals. Compare the other routes with Desktop itself, not a reconstructed
+hub path: the two query encoders disagree on `~` and `*`.
 
 ## Live-only Go tests need their own compile pass (2026-11-11, #4654)
 
@@ -1098,8 +1221,8 @@ Retain strict checks for the complete target set, existing modules, artifact pat
 ## Go tests requiring macOS built-in commands (2026-11-02)
 
 - The Messages reader needs SQLite with JSON output. For a portable run, install `sqlite3` on PATH and use the
-  synthetic home under `server/extensions/imessage/reader/testdata/home`. From `server/`, run
-  `go test -count=1 ./internal/connector/conformance/imessagetest`. The opt-in parity writer requires SQLite.
+  synthetic home under `extensions/imessage/testdata/home`. From `extensions/imessage/`, run
+  `go test -count=1 ./...` (and from `server/`, `go test -count=1 ./internal/connector/conformance/imessagetest`).
 - `sqlite3 -json` prints nothing for no rows, not `[]`; check empty before parsing.
 
 ## Go tests dependent on time of day (2026-11-03, #656, #664)
@@ -1565,6 +1688,20 @@ To check that a failure is this, move `dev.json` aside in the app's data contain
 - Presence tests wait for the existing state notification or report-request counter before checking the result (#2820). A negative observation keeps its entire window and fails immediately on an early result; it does not prove an unobservable internal wait has started. A wall-clock-seeded connection number needs a bounded check of that actual clock boundary, not a fixed startup delay.
 
 - A hosted test can install its app and establish the test-manager session yet never receive a PID from the app-launch request (#2671). Keep that distinct from a test assertion or a later shutdown error. Compare launch options with a passing run before changing them: `wait_for_debugger=1` also occurs in successful XCTest launches. Capture only the owned synthetic app and simulator's launch metadata within the original readiness window, with bounded time and output. An empty or unavailable diagnostic does not establish a cause, and adding diagnostics does not prove the launch fault is repaired.
+
+## A byte differential can agree on two refusals (#52526)
+
+- Count successful generated requests separately for each projection. A missing session state made a whole
+  search corpus return the same empty buffer on both builds. Check original fixture answers independently,
+  distinguish empty buffers from valid empty JSON and URL refusals, and fail if too few generated inputs succeed.
+
+## Measuring a storage backlog on a worker thread (#52280)
+
+- A thread-local allocator on the dispatching thread misses the worker's allocations. Queue a fixed burst first and
+  run the real worker on the metered thread. Separately race live producers against a disk reader. Count actual
+  replacements and syncs, not requests: consecutive saves can replace a pending value even without group commit.
+  Check that competing writers really completed syncs. To reproduce slow storage, delay the real sync calls rather
+  than replacing them, and keep the original queue timeout.
 
 ## Warm allocation measurements need one processor (2026-11-10, #3390)
 

@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -53,6 +54,34 @@ type autonomyTestHub struct {
 	revProbe       chan string
 	revProbePrefix string
 	revProbeSeq    atomic.Int64
+
+	startSession bool
+	wholeTurn    []proto.Item     // when set, every conversation's whole transcript
+	sent         []map[string]any // what assistant.send delivered, in order
+	nodeMu       sync.Mutex
+	nodeCalls    []autonomyNodeCall
+}
+
+type autonomyNodeCall struct {
+	Device string
+	Method string
+	Params json.RawMessage
+}
+
+func (h *autonomyTestHub) nodeCallsList() []autonomyNodeCall {
+	h.nodeMu.Lock()
+	defer h.nodeMu.Unlock()
+	return slices.Clone(h.nodeCalls)
+}
+
+func (h *autonomyTestHub) sessionStartCount() int {
+	n := 0
+	for _, call := range h.nodeCallsList() {
+		if call.Method == "session.start" {
+			n++
+		}
+	}
+	return n
 }
 
 func newAutonomyTestHub(devices ...assistant.Device) *autonomyTestHub {
@@ -101,6 +130,9 @@ func (h *autonomyTestHub) DeviceCall(_ context.Context, call assistant.DeviceCal
 			SessionID string `json:"session_id"`
 		}
 		_ = json.Unmarshal(call.Params, &args)
+		if h.wholeTurn != nil {
+			return json.Marshal(map[string]any{"items": h.wholeTurn, "has_more": false})
+		}
 		if h.sessionItems != nil {
 			page, err := h.sessionItems(call.Device, args.SessionID)
 			if err != nil {
@@ -109,6 +141,23 @@ func (h *autonomyTestHub) DeviceCall(_ context.Context, call assistant.DeviceCal
 			return json.Marshal(page)
 		}
 		return json.RawMessage(`{"items":[]}`), nil
+	case assistant.DeviceAssistantSend:
+		var args map[string]any
+		_ = json.Unmarshal(call.Params, &args)
+		h.sent = append(h.sent, args)
+		return json.Marshal(map[string]any{"session_id": args["session_id"]})
+	case "session.start":
+		h.nodeMu.Lock()
+		h.nodeCalls = append(h.nodeCalls, autonomyNodeCall{Device: call.Device, Method: call.Method, Params: slices.Clone(call.Params)})
+		h.nodeMu.Unlock()
+		if !h.startSession {
+			return json.RawMessage(`{}`), nil
+		}
+		var args struct {
+			Cwd string `json:"cwd"`
+		}
+		_ = json.Unmarshal(call.Params, &args)
+		return json.Marshal(map[string]any{"session": proto.Session{SessionID: "spawned-agent-1", Cwd: args.Cwd, Agent: "claude"}})
 	default:
 		return json.RawMessage(`{}`), nil
 	}
@@ -272,7 +321,7 @@ type autonomyMemStore struct {
 	plans       map[string]db.TaskPlanRow
 	feed        []db.FeedRow
 	claims      map[string]string
-	sentAudit   []db.SentAsUser
+	sentAudit   []connectorwire.SentAsUser
 	failSetting atomic.Bool
 	hookMu      sync.Mutex
 	onSetting   func(key string) error
@@ -305,7 +354,7 @@ func (st *autonomyMemStore) SettleSend(_ context.Context, id, state string) erro
 	return nil
 }
 
-func (st *autonomyMemStore) RecordSentAsUser(_ context.Context, row db.SentAsUser) (int64, error) {
+func (st *autonomyMemStore) RecordSentAsUser(_ context.Context, row connectorwire.SentAsUser) (int64, error) {
 	st.casMu.Lock()
 	defer st.casMu.Unlock()
 	row.ID = int64(len(st.sentAudit) + 1)
@@ -347,17 +396,17 @@ func (st *autonomyMemStore) SetSentAsUserSettlement(_ context.Context, id int64,
 				st.sentAudit[i].Action = action
 			}
 			if len(targetMerge) > 0 {
-				st.sentAudit[i].Target = db.MergeSentAsUserTargetAddOnly(st.sentAudit[i].Target, targetMerge)
+				st.sentAudit[i].Target = sentstore.MergeSentAsUserTargetAddOnly(st.sentAudit[i].Target, targetMerge)
 			}
 		}
 	}
 	return nil
 }
 
-func (st *autonomyMemStore) SentAsUsersForArchive(_ context.Context, connector string, since, until time.Time) ([]db.SentAsUser, error) {
+func (st *autonomyMemStore) SentAsUsersForArchive(_ context.Context, connector string, since, until time.Time) ([]connectorwire.SentAsUser, error) {
 	st.casMu.Lock()
 	defer st.casMu.Unlock()
-	var out []db.SentAsUser
+	var out []connectorwire.SentAsUser
 	for _, row := range st.sentAudit {
 		if connector != "" && row.Connector != connector {
 			continue

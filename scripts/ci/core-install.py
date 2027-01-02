@@ -63,6 +63,10 @@ PLAT = f"linux-{ARCH}"
 MIN_SHM_FREE_BYTES = 2 * 1024 * 1024 * 1024
 MIN_STORED_GZIP_FREE_BYTES = 5 * 1024 * 1024 * 1024
 MIN_WARM_GOCACHE_FILES = 1000
+POSTGRES_READY_TIMEOUT = 150
+POSTGRES_PROBE_TIMEOUT = 20
+POSTGRES_CREATEDB_TIMEOUT = 90
+DOCKER_INSPECT_TIMEOUT = 60
 
 
 def _gocache_is_warm(gocache):
@@ -126,6 +130,51 @@ class TimedOut(Exception):
     pass
 
 
+class OverallTimedOut(TimedOut):
+    """Raised when the process-wide check deadline expires; never swallowed as a transient probe timeout."""
+    pass
+
+
+# Async-signal-safe (lock-free) process-wide deadline state so worker threads abort retries and cap probe budgets
+# promptly when main()'s SIGALRM fires instead of blocking ThreadPoolExecutor.__exit__ past the outer CI kill limit.
+_OVERALL_EXPIRED = False
+_OVERALL_DEADLINE = None
+_OVERALL_MESSAGE = None
+
+
+def _set_overall_deadline(seconds, *, clock=time.monotonic):
+    global _OVERALL_EXPIRED, _OVERALL_DEADLINE, _OVERALL_MESSAGE
+    _OVERALL_EXPIRED = False
+    _OVERALL_MESSAGE = f"the whole check ({seconds}s)"
+    _OVERALL_DEADLINE = clock() + seconds
+
+
+def _trigger_overall_timeout():
+    global _OVERALL_EXPIRED
+    _OVERALL_EXPIRED = True
+
+
+def _clear_overall_deadline():
+    global _OVERALL_EXPIRED, _OVERALL_DEADLINE, _OVERALL_MESSAGE
+    _OVERALL_EXPIRED = False
+    _OVERALL_DEADLINE = None
+    _OVERALL_MESSAGE = None
+
+
+def _overall_remaining(clock=time.monotonic):
+    """Return seconds left before the process-wide deadline (or None if unset); raise OverallTimedOut if expired."""
+    message = _OVERALL_MESSAGE or "the whole check"
+    if _OVERALL_EXPIRED:
+        raise OverallTimedOut(message)
+    deadline = _OVERALL_DEADLINE
+    if deadline is None:
+        return None
+    remaining = deadline - clock()
+    if remaining <= 0:
+        raise OverallTimedOut(message)
+    return remaining
+
+
 def check(ok, what):
     if not ok:
         raise Failed(what)
@@ -163,15 +212,102 @@ def docker(*args, timeout=120):
     return run([DOCKER, *args], timeout)
 
 
-def wait_for(what, seconds, probe, interval=0.3):
-    deadline = time.monotonic() + seconds
+def wait_for(what, seconds, probe, interval=0.3, *, on_timeout=None, pass_remaining=False,
+             clock=time.monotonic, sleep=time.sleep):
+    deadline = clock() + seconds
+    attempts = 0
+    probe_timeouts = 0
+    last_timeout = None
     while True:
-        got = probe()
+        overall_rem = _overall_remaining(clock)
+        local_rem = deadline - clock()
+        if attempts > 0 and local_rem <= 0:
+            break
+        effective_rem = local_rem if overall_rem is None else min(local_rem, overall_rem)
+        attempts += 1
+        try:
+            got = probe(max(0.1, effective_rem)) if pass_remaining else probe()
+        except OverallTimedOut:
+            raise
+        except TimedOut as exc:
+            _overall_remaining(clock)
+            probe_timeouts += 1
+            last_timeout = str(exc)
+            got = None
         if got:
             return got
-        if time.monotonic() > deadline:
-            raise TimedOut(what)
-        time.sleep(interval)
+        overall_rem = _overall_remaining(clock)
+        local_rem = deadline - clock()
+        if local_rem <= 0:
+            break
+        wait_rem = local_rem if overall_rem is None else min(local_rem, overall_rem)
+        sleep(min(interval, wait_rem))
+    _overall_remaining(clock)
+    msg = what
+    if probe_timeouts:
+        msg = f"{what} (after {attempts} attempts, {probe_timeouts} probe timeouts, last timeout: {last_timeout})"
+    if on_timeout is not None:
+        try:
+            extra = on_timeout()
+        except OverallTimedOut:
+            raise
+        except Exception as exc:
+            extra = f"diagnostics failed: {exc}"
+        if extra:
+            msg = f"{msg}\n{str(extra).strip()}"
+    raise TimedOut(msg)
+
+
+def _docker_logs_tail(container, lines=50, timeout=15):
+    """Best-effort tail of a container's logs for timeout diagnostics; never raises except on OverallTimedOut."""
+    overall_rem = _overall_remaining()
+    effective_timeout = timeout if overall_rem is None else max(0.1, min(timeout, overall_rem))
+    try:
+        r = docker("logs", "--tail", str(lines), container, timeout=effective_timeout)
+    except OverallTimedOut:
+        raise
+    except (TimedOut, OSError) as exc:
+        _overall_remaining()
+        return f"<docker logs failed: {exc}>"
+    out = (r.stdout + r.stderr).strip()
+    if r.returncode != 0:
+        return f"<docker logs exit {r.returncode}: {out[-400:]}>"
+    return out[-2000:] if out else "<empty>"
+
+
+def wait_for_postgres(pg, timeout=POSTGRES_READY_TIMEOUT, probe_timeout=POSTGRES_PROBE_TIMEOUT, interval=0.3,
+                      *, clock=time.monotonic, sleep=time.sleep):
+    """Wait for Postgres inside container `pg` to answer `select 1`, retrying transient per-probe timeouts."""
+    last_probe = [None]
+
+    def probe(remaining):
+        r = docker(
+            "exec", pg, "psql", "-h", "127.0.0.1", "-U", "persona", "-d", "persona", "-c", "select 1",
+            timeout=min(probe_timeout, remaining),
+        )
+        if r.returncode == 0:
+            return True
+        msg = (r.stderr or r.stdout).strip()[-400:]
+        last_probe[0] = f"exit {r.returncode}: {msg}" if msg else f"exit {r.returncode}"
+        return False
+
+    def diagnostics():
+        parts = []
+        if last_probe[0]:
+            parts.append(f"last psql: {last_probe[0]}")
+        parts.append(f"postgres logs (tail 50):\n{_docker_logs_tail(pg, lines=50)}")
+        return "\n".join(parts)
+
+    return wait_for(
+        "Postgres readiness",
+        timeout,
+        probe,
+        interval=interval,
+        on_timeout=diagnostics,
+        pass_remaining=True,
+        clock=clock,
+        sleep=sleep,
+    )
 
 
 def sha256(path):
@@ -222,7 +358,20 @@ def settings(block, site, database):
 
 # --- packages --------------------------------------------------------------------------------------------------------
 
-def build_packages(work, env, update_url):
+def _default_build_procs():
+    """Choose bounded `-p` for each of the two concurrent Go builds (full + core) without oversubscribing shared nodes.
+
+    On 3-pod-per-32C-node heavy CI runners, running two concurrent `go build` processes with `cpu_count // 2` (~15-16
+    each) spawns 30-32 compile/link workers inside one pod and thrashes sibling pods. Cap the default at 6 per edition
+    (12 combined in this pod) while allowing explicit override via `PERSONA_CORE_BUILD_PROCS`.
+    """
+    configured = (os.environ.get("PERSONA_CORE_BUILD_PROCS") or "").strip()
+    if configured:
+        return configured
+    return str(min(6, max(2, (os.cpu_count() or 4) // 2)))
+
+
+def build_packages(work, env, update_url, *, on_full_ready=None):
     """Both editions' packages for this machine, laid out as a publisher serves them; the release's facts."""
     build = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M")
     version = f"v0.0.0-ci-{build}"
@@ -234,6 +383,14 @@ def build_packages(work, env, update_url):
     full.mkdir(parents=True)
     full_env = dict(env, CGO_ENABLED="0", GOOS="linux", GOARCH=ARCH)
     core_env = dict(env, LDFLAGS=ldflags)
+    # Give concurrent full + core Go builds generous GC headroom so compiler/linker workers spend less time in GC
+    # without touching output bytes, unless the caller pinned GOGC explicitly. Also cap each concurrent `go build`'s
+    # `-p` workers (default min(6, cpu_count // 2), i.e. <=12 combined in this pod) so the two parallel builds do not
+    # oversubscribe 3-pod-per-32C-node heavy runners when PR changes invalidate shared internal packages (#52195).
+    full_env.setdefault("GOGC", "400")
+    core_env.setdefault("GOGC", "400")
+    build_procs = _default_build_procs()
+    core_env.setdefault("PERSONA_CORE_BUILD_PROCS", build_procs)
 
     # Warm only the shared non-module Go packages when GOCACHE is cold (e.g. a brand-new runner with no restored
     # `core-other` cache) so concurrent full + core builds do not compile ~2,000 shared packages twice. When the
@@ -243,6 +400,20 @@ def build_packages(work, env, update_url):
     stage = work / "full/stage"
     stage.mkdir(parents=True)
     gzip_level = _default_gzip_level(work)
+
+    # Create the served flat directory up front and render install.sh immediately so full-edition files can be published
+    # into site/dl/ the moment full finishes (before core_pack completes) without mutating or replacing the directory
+    # that Site is already serving.
+    site = work / "site"
+    (site / "dl").mkdir(parents=True, exist_ok=True)
+    must([sys.executable, str(ROOT / "scripts/persona_identity.py"), "--render-installer", str(ROOT / "scripts/deploy/install.sh"),
+          str(site / "install.sh"), update_url], 60, "render install.sh", cwd=ROOT, env=env)
+
+    def _link_or_copy(src, dst):
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
 
     gocache = Path(env.get("GOCACHE") or "")
     warm_s = 0.0
@@ -255,7 +426,7 @@ def build_packages(work, env, update_url):
 
     def build_and_pack_full():
         t0 = time.monotonic()
-        must(["go", "build", "-tags", tags, "-trimpath", "-ldflags", ldflags, "-o", str(stage) + "/",
+        must(["go", "build", "-p", build_procs, "-tags", tags, "-trimpath", "-ldflags", ldflags, "-o", str(stage) + "/",
               *(f"./cmd/{program}" for program in PROGRAMS)],
              900, "build full edition programs", cwd=SERVER, env=full_env)
         build_s = time.monotonic() - t0
@@ -270,6 +441,19 @@ def build_packages(work, env, update_url):
         # it does not run `personad release policy-check` or publish.sh's gates.
         must([host, "release", "manifest", "--dir", str(full), "--version", version, "--build", build, "--commit", commit,
               "--out", str(full / "latest.json")], 300, "the full manifest", cwd=ROOT, env=env)
+        # Publish full-edition files into site/dl/ immediately so full-edition container install can overlap core_pack.
+        gz_files = sorted(full.glob("*.gz"))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(gz_files))) as hpool:
+            digests = list(hpool.map(sha256, gz_files))
+        sums = []
+        for gz, digest in zip(gz_files, digests):
+            _link_or_copy(gz, site / "dl" / gz.name)
+            sums.append(f"{digest}  {gz.name}\n")
+        (site / "dl/SHA256SUMS").write_text("".join(sums))
+        (site / "dl/VERSION").write_text(version + "\n")
+        shutil.copy2(full / "latest.json", site / "dl/latest.json")
+        if on_full_ready is not None:
+            on_full_ready(full)
         return build_s, time.monotonic() - t1
 
     def build_core():
@@ -294,33 +478,12 @@ def build_packages(work, env, update_url):
         core_build_s = core_future.result()
     core_pack_s = pack_core()
     print(f"build_packages timing: warm={warm_s:.1f}s full_build={full_build_s:.1f}s full_pack={full_pack_s:.1f}s "
-          f"core_build={core_build_s:.1f}s core_pack={core_pack_s:.1f}s gzip={gzip_level}", flush=True)
-    # One flat directory, as the site serves it (hardlink .gz files instead of copying ~150 MB across the same fs).
-    site = work / "site"
-    (site / "dl").mkdir(parents=True)
-    def _link_or_copy(src, dst):
-        try:
-            os.link(src, dst)
-        except OSError:
-            shutil.copy2(src, dst)
-
-    gz_files = sorted(full.glob("*.gz"))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(gz_files))) as hpool:
-        digests = list(hpool.map(sha256, gz_files))
-    sums = []
-    for gz, digest in zip(gz_files, digests):
-        _link_or_copy(gz, site / "dl" / gz.name)
-        sums.append(f"{digest}  {gz.name}\n")
-    (site / "dl/SHA256SUMS").write_text("".join(sums))
-    (site / "dl/VERSION").write_text(version + "\n")
-    shutil.copy2(full / "latest.json", site / "dl/latest.json")
+          f"core_build={core_build_s:.1f}s core_pack={core_pack_s:.1f}s procs={build_procs} gzip={gzip_level}", flush=True)
     for f in sorted((core / "dl").iterdir()):
         if f.name.endswith(".gz"):
             _link_or_copy(f, site / "dl" / f.name)
         else:
             shutil.copy2(f, site / "dl" / f.name)
-    must([sys.executable, str(ROOT / "scripts/persona_identity.py"), "--render-installer", str(ROOT / "scripts/deploy/install.sh"),
-          str(site / "install.sh"), update_url], 60, "render install.sh", cwd=ROOT, env=env)
     return {"version": version, "build": int(build), "commit": commit, "site": site, "full": full, "core": core / "bin"}
 
 
@@ -404,7 +567,7 @@ class Machine:
         check(r.returncode == 0, f"start {name}: {r.stderr.strip()}")
         self.ip = must(
             [DOCKER, "inspect", name, "--format", f"{{{{(index .NetworkSettings.Networks {json.dumps(network)}).IPAddress}}}}"],
-            30,
+            DOCKER_INSPECT_TIMEOUT,
             f"container IP of {name}",
         ).strip()
         check(bool(self.ip), f"container IP of {name} is empty")
@@ -426,8 +589,16 @@ class Machine:
         check(r.returncode == 0, f"copy {path} out of {self.name}: {r.stderr.strip()}")
         return to
 
-    def log(self):
-        return self.sh("cat ~/.persona/hub.log 2>/dev/null || true").stdout[-4000:]
+    def log(self, timeout=30):
+        overall_rem = _overall_remaining()
+        effective_timeout = timeout if overall_rem is None else max(0.1, min(timeout, overall_rem))
+        try:
+            return self.sh("cat ~/.persona/hub.log 2>/dev/null || true", timeout=effective_timeout).stdout[-4000:]
+        except OverallTimedOut:
+            raise
+        except TimedOut as exc:
+            _overall_remaining()
+            return f"<hub.log timed out: {exc}>"
 
 
 def install(machine, blocks, site_url, database, what, edit=lambda s: s):
@@ -519,15 +690,18 @@ def pair_node(machine, head, blocks, release, work, env):
                              "test -s ~/.persona/link.json && test ! -e ~/.persona/hub.json", "the paired node files")
     machine.must(node_home + blocks[2], "start the node as the document's no-service-manager block says")
 
-    def online():
-        code, body, _ = api(machine, "GET", "/api/v1/machines")
+    def online(remaining):
+        code, body, _ = api(machine, "GET", "/api/v1/machines", timeout=min(30, remaining))
         if code != 0:
             return None
-        machines = json.loads(body).get("machines") or []
+        try:
+            machines = json.loads(body).get("machines") or []
+        except json.JSONDecodeError:
+            return None
         return next((m for m in machines if m.get("id") == "ci-node" and m.get("online") is True
                      and m.get("node_version") == release["version"]), None)
 
-    found = wait_for("the paired core node in the hub's machine list", 150, online)
+    found = wait_for("the paired core node in the hub's machine list", 150, online, pass_remaining=True)
     check(found.get("kind") == "link" and found.get("transport") == "link", f"the node's transport: {found}")
     for program in ("persona-node", "persona-link"):
         got = machine.copy_out(f"/root/core-install-node/.persona/bin/{program}", work / f"installed-core-{program}")
@@ -558,8 +732,10 @@ def main():
     args = parser.parse_args()
 
     def alarm(*_):
-        raise TimedOut(f"the whole check ({args.timeout}s)")
+        _trigger_overall_timeout()
+        raise OverallTimedOut(f"the whole check ({args.timeout}s)")
 
+    _set_overall_deadline(args.timeout)
     signal.signal(signal.SIGALRM, alarm)
     signal.alarm(args.timeout)
 
@@ -579,10 +755,9 @@ def main():
         gateway = must([DOCKER, "network", "inspect", network, "--format", "{{(index .IPAM.Config 0).Gateway}}"], 30,
                        "the network's gateway").strip()
         # The site's address is in the binaries (their update URL) and in install.sh: listen first, then build.
-        (work / "site").mkdir()
+        (work / "site" / "dl").mkdir(parents=True)
         site = Site(work / "site", gateway)
         site_url = f"http://{gateway}:{site.port}"
-        (work / "site").rmdir()
         # Start Postgres and both clean containers concurrently with package builds so container image pulls and
         # Postgres init overlap with Go compilation instead of sitting on the critical path.
         password = secrets.token_hex(8)
@@ -596,144 +771,176 @@ def main():
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as mpool:
                 core_f = mpool.submit(Machine, f"{prefix}-core", network)
                 full_f = mpool.submit(Machine, f"{prefix}-full", network)
-                wait_for("Postgres readiness", 90, lambda: docker(
-                    "exec", pg, "psql", "-h", "127.0.0.1", "-U", "persona", "-d", "persona", "-c", "select 1", timeout=10).returncode == 0)
-                must([DOCKER, "exec", pg, "createdb", "-h", "127.0.0.1", "-U", "persona", "persona_full"], 30, "the full edition's database")
+                wait_for_postgres(pg)
+                must([DOCKER, "exec", pg, "createdb", "-h", "127.0.0.1", "-U", "persona", "persona_full"],
+                     POSTGRES_CREATEDB_TIMEOUT, "the full edition's database")
                 return core_f.result(), full_f.result()
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as prep_pool:
-            pkg_future = prep_pool.submit(build_packages, work, env, site_url + "/dl")
-            ctr_future = prep_pool.submit(prepare_containers)
-            release = pkg_future.result()
-            core, full = ctr_future.result()
-        machines.extend((core, full))
-
-        def _check_edition_tags(program):
-            check(has_core_tag(release["core"] / f"{program}-{PLAT}", env), f"the core edition's {program} lacks {CORE_TAG}")
-            check(not has_core_tag(release["full"] / f"{program}-{PLAT}", env), f"the full edition's {program} has {CORE_TAG}")
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(PROGRAMS)) as tpool:
-            list(tpool.map(_check_edition_tags, PROGRAMS))
-        print(f"packages: {release['version']} for {PLAT}, both editions, served at {site_url}", flush=True)
-
-        def documented_checks(machine, head_script, expect_core):
+        def documented_checks(machine, head_script, expect_core, timeout=30):
             checks = blocks[4] if expect_core else blocks[4].replace("grep 'modules: loaded none'", "grep 'modules: loaded'") \
                 .replace("cat ~/.persona/bin/.edition", "test ! -e ~/.persona/bin/.edition")
-            return machine.sh(head_script + checks, 30)
+            return machine.sh(head_script + checks, timeout)
 
-        def passes(machine, head_script, expect_core):
-            r = documented_checks(machine, head_script, expect_core)
-            return r if r.returncode == 0 else None
+        def wait_documented_checks(machine, head_script, expect_core, what, seconds=180):
+            last_output = []
 
-        # Precompute expected SHA-256 digests once in parallel so core and full container checks do not re-hash them.
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(HUB_PROGRAMS) * 2) as hpool:
-            core_hub_hashes = dict(zip(HUB_PROGRAMS, hpool.map(lambda p: sha256(release["core"] / f"{p}-{PLAT}"), HUB_PROGRAMS)))
-            full_hub_hashes = dict(zip(HUB_PROGRAMS, hpool.map(lambda p: sha256(release["full"] / f"{p}-{PLAT}"), HUB_PROGRAMS)))
+            def probe(remaining):
+                r = documented_checks(machine, head_script, expect_core, timeout=min(30, remaining))
+                if r.returncode == 0:
+                    return r
+                last_output[:] = [(r.stderr or r.stdout).strip()[-800:]]
+                return None
 
-        # Run phase 1 (core edition install/checks/browser sign-in/node pairing) and phase 4 (full edition
-        # install/checks/update check from the same flat directory) concurrently in their isolated containers and
-        # databases (`persona` vs `persona_full`). Per-container IP filtering on Site keeps HTTP request assertions
-        # exact, and phase 4 finishes before phase 2 mutates `dl/latest.json` and `dl/core-latest.json`.
-        dl = release["site"] / "dl"
-
-        def run_core_install_and_checks():
-            logs = []
-            mark = site.mark()
-            _, head = install(core, blocks, site_url, database("persona"), "core edition")
-            asked = site.since(mark, client_ip=core.ip)
-            check(not full_names(asked), f"the --core install asked for a full edition file: {full_names(asked)}")
-            check(f"/dl/core-personad-{PLAT}.gz" in asked and "/dl/core-SHA256SUMS" in asked, f"the --core install asked for {asked}")
             try:
-                r = wait_for("the document's checks on the core edition", 180, lambda: passes(core, head, True))
-            except TimedOut:
-                raise Failed("the document's checks never passed on the core edition:\n"
-                             + documented_checks(core, head, True).stderr[-800:] + "\n" + core.log())
-            check('"ok":true' in r.stdout.replace(" ", ""), f"health: {r.stdout[:200]}")
-            check(r.stdout.strip().splitlines()[-1] == "core", f"the edition file says {r.stdout.strip().splitlines()[-1]!r}")
-            check("modules: loaded none" in r.stdout, "the manager's module list")
-
-            def _verify_core_program(program):
-                got = core.copy_out(f"/root/.persona/bin/{program}", work / f"installed-core-{program}")
-                check(sha256(got) == core_hub_hashes[program], f"the installed {program} is not the core edition's build")
-                check(has_core_tag(got, env), f"the installed {program} lacks {CORE_TAG}")
-
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(HUB_PROGRAMS)) as vpool:
-                list(vpool.map(_verify_core_program, HUB_PROGRAMS))
-            version = core.must("~/.persona/bin/personad version -v", "personad version")
-            check(version.splitlines()[0] == release["version"] and f"channel release, build {release['build']}" in version,
-                  f"personad version -v: {version!r}")
-
-            def wait_hello_features(machine, seconds=30):
-                def probe():
-                    code, body, _ = api(machine, "GET", "/api/v1/health")
-                    if code != 0:
-                        return None
+                return wait_for(what, seconds, probe, pass_remaining=True)
+            except OverallTimedOut:
+                raise
+            except TimedOut as exc:
+                _overall_remaining()
+                tail = last_output[0] if last_output else ""
+                if not tail:
+                    overall_rem = _overall_remaining()
+                    diag_timeout = 15 if overall_rem is None else max(0.1, min(15, overall_rem))
                     try:
-                        data = json.loads(body)
-                    except json.JSONDecodeError:
-                        return None
-                    feats = set(data.get("features") or [])
-                    return feats if "modules" in feats else None
-                return wait_for("the hello modules marker", seconds, probe)
+                        tail = documented_checks(machine, head_script, expect_core, timeout=diag_timeout).stderr[-800:]
+                    except OverallTimedOut:
+                        raise
+                    except TimedOut as diag_exc:
+                        _overall_remaining()
+                        tail = f"<diagnostic check timed out: {diag_exc}>"
+                raise Failed(f"{what} never passed ({exc}):\n{tail}\n{machine.log()}")
 
-            health = json.loads(r.stdout.splitlines()[0])
-            features = set(health.get("features") or [])
-            if "modules" not in features:
-                # The manager prints `modules: loaded none` slightly before its bus hello reaches the hub's /api/v1/health
-                # feature set; wait briefly for that handshake instead of flaking on a tight poll window.
-                features = wait_hello_features(core, 30)
-            check("modules" in features, "the hello lacks the modules marker")
-            built_in = {p.parent.name for p in (SERVER / "internal/modules").glob("*/module.json")}
-            module_flags = sorted(f for f in features if f.startswith("module.") and f.removeprefix("module.") in built_in)
-            check(not module_flags, f"the core-only hello announces built-in module flags: {module_flags}")
-            client_flags = sorted(f for f in features if f.startswith("module.") and f.removeprefix("module.") not in built_in)
-            logs.append(f"hello: modules marker present, no built-in module.<id> flag (client-only: {', '.join(client_flags) or 'none'})")
-            logs.append(browser_sign_in(core))
+        def run_full_install_and_checks(full_machine, full_bin_dir):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(HUB_PROGRAMS)) as hpool:
+                full_hub_hashes = dict(zip(HUB_PROGRAMS, hpool.map(lambda p: sha256(full_bin_dir / f"{p}-{PLAT}"), HUB_PROGRAMS)))
             mark = site.mark()
-            node = pair_node(core, head, node_blocks, release, work, env)
-            asked = site.since(mark, client_ip=core.ip)
-            check(not full_names(asked), f"the core node install asked for a full edition file: {full_names(asked)}")
-            check(f"/dl/core-persona-node-{PLAT}.gz" in asked and f"/dl/core-persona-link-{PLAT}.gz" in asked
-                  and f"/dl/{release['version']}/core-manifest.json" in asked,
-                  f"the core node install asked for {asked}")
-            logs.append(f"node: {node['id']} paired and online over Persona Link; core persona-node and persona-link")
-            logs.append("core edition: installed by the document, hub and manager run, modules: loaded none")
-            return head, logs
-
-        def run_full_install_and_checks():
-            mark = site.mark()
-            _, full_head = install(full, blocks, site_url, database("persona_full"), "full edition",
+            _, full_head = install(full_machine, blocks, site_url, database("persona_full"), "full edition",
                                    edit=lambda s: s.replace(" --core", ""))
-            asked = site.since(mark, client_ip=full.ip)
+            asked = site.since(mark, client_ip=full_machine.ip)
             check(not core_names(asked), f"the full install asked for a core file: {core_names(asked)}")
             check(f"/dl/personad-{PLAT}.gz" in asked and "/dl/SHA256SUMS" in asked, f"the full install asked for {asked}")
-            try:
-                r = wait_for("the checks on the full edition", 180, lambda: passes(full, full_head, False))
-            except TimedOut:
-                raise Failed("the checks never passed on the full edition:\n"
-                             + documented_checks(full, full_head, False).stderr[-800:] + "\n" + full.log())
+            r = wait_documented_checks(full_machine, full_head, False, "the checks on the full edition")
             loaded = re.search(r"modules: loaded (.+)", r.stdout)
             check(loaded and loaded.group(1).strip() != "none",
                   f"the full edition's manager loaded {loaded.group(1) if loaded else '?'}")
 
             def _verify_full_program(program):
-                got = full.copy_out(f"/root/.persona/bin/{program}", work / f"installed-full-{program}")
+                got = full_machine.copy_out(f"/root/.persona/bin/{program}", work / f"installed-full-{program}")
                 check(sha256(got) == full_hub_hashes[program], f"the installed {program} is not the full edition's build")
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(HUB_PROGRAMS)) as vpool:
                 list(vpool.map(_verify_full_program, HUB_PROGRAMS))
             mark = site.mark()
-            code, body, err = api(full, "POST", "/api/v1/hub/update/check")
+            code, body, err = api(full_machine, "POST", "/api/v1/hub/update/check")
             check(code == 0, f"the full hub's update check failed: {err.strip()[-400:]}")
-            asked = site.since(mark, client_ip=full.ip)
+            asked = site.since(mark, client_ip=full_machine.ip)
             check("/dl/latest.json" in asked and not core_names(asked), f"the full hub's update check asked for {asked}")
             return f"full edition: installed from the same directory, modules: loaded {loaded.group(1).strip()}"
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as inst_pool:
-            core_inst_f = inst_pool.submit(run_core_install_and_checks)
-            full_inst_f = inst_pool.submit(run_full_install_and_checks)
+        # Launch the full-edition container install as soon as full packages and containers are ready, overlapping
+        # `core_edition.sh pack` while keeping `dl/latest.json` untouched until phase 2.
+        full_inst_holder = []
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as prep_pool:
+            ctr_future = prep_pool.submit(prepare_containers)
+
+            def _start_full_when_ready(full_bin_dir):
+                def _run():
+                    _, full_machine = ctr_future.result()
+                    return run_full_install_and_checks(full_machine, full_bin_dir)
+                full_inst_holder.append(prep_pool.submit(_run))
+
+            pkg_future = prep_pool.submit(build_packages, work, env, site_url + "/dl", on_full_ready=_start_full_when_ready)
+            release = pkg_future.result()
+            core, full = ctr_future.result()
+            machines.extend((core, full))
+
+            # core_edition.sh pack already verified core and full edition tags for every program; keep the explicit
+            # core-hub SHA-256 precomputation here in parallel with the already-running full install.
+            print(f"packages: {release['version']} for {PLAT}, both editions, served at {site_url}", flush=True)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(HUB_PROGRAMS)) as hpool:
+                core_hub_hashes = dict(zip(HUB_PROGRAMS, hpool.map(lambda p: sha256(release["core"] / f"{p}-{PLAT}"), HUB_PROGRAMS)))
+
+            dl = release["site"] / "dl"
+
+            def run_core_install_and_checks():
+                logs = []
+                mark = site.mark()
+                _, head = install(core, blocks, site_url, database("persona"), "core edition")
+                asked = site.since(mark, client_ip=core.ip)
+                check(not full_names(asked), f"the --core install asked for a full edition file: {full_names(asked)}")
+                check(f"/dl/core-personad-{PLAT}.gz" in asked and "/dl/core-SHA256SUMS" in asked, f"the --core install asked for {asked}")
+                r = wait_documented_checks(core, head, True, "the document's checks on the core edition")
+                check('"ok":true' in r.stdout.replace(" ", ""), f"health: {r.stdout[:200]}")
+                check(r.stdout.strip().splitlines()[-1] == "core", f"the edition file says {r.stdout.strip().splitlines()[-1]!r}")
+                check("modules: loaded none" in r.stdout, "the manager's module list")
+
+                def _verify_core_program(program):
+                    got = core.copy_out(f"/root/.persona/bin/{program}", work / f"installed-core-{program}")
+                    check(sha256(got) == core_hub_hashes[program], f"the installed {program} is not the core edition's build")
+                    check(has_core_tag(got, env), f"the installed {program} lacks {CORE_TAG}")
+
+                def _verify_core_binaries_and_version():
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=len(HUB_PROGRAMS)) as vpool:
+                        list(vpool.map(_verify_core_program, HUB_PROGRAMS))
+                    version = core.must("~/.persona/bin/personad version -v", "personad version")
+                    check(version.splitlines()[0] == release["version"] and f"channel release, build {release['build']}" in version,
+                          f"personad version -v: {version!r}")
+
+                def wait_hello_features(machine, seconds=30):
+                    def probe(remaining):
+                        code, body, _ = api(machine, "GET", "/api/v1/health", timeout=min(15, remaining))
+                        if code != 0:
+                            return None
+                        try:
+                            data = json.loads(body)
+                        except json.JSONDecodeError:
+                            return None
+                        feats = set(data.get("features") or [])
+                        return feats if "modules" in feats else None
+                    return wait_for("the hello modules marker", seconds, probe, pass_remaining=True)
+
+                def _verify_hello():
+                    health = json.loads(r.stdout.splitlines()[0])
+                    features = set(health.get("features") or [])
+                    if "modules" not in features:
+                        # The manager prints `modules: loaded none` slightly before its bus hello reaches the hub's /api/v1/health
+                        # feature set; wait briefly for that handshake instead of flaking on a tight poll window.
+                        features = wait_hello_features(core, 30)
+                    check("modules" in features, "the hello lacks the modules marker")
+                    built_in = {p.parent.name for p in (SERVER / "internal/modules").glob("*/module.json")}
+                    module_flags = sorted(f for f in features if f.startswith("module.") and f.removeprefix("module.") in built_in)
+                    check(not module_flags, f"the core-only hello announces built-in module flags: {module_flags}")
+                    client_flags = sorted(f for f in features if f.startswith("module.") and f.removeprefix("module.") not in built_in)
+                    return f"hello: modules marker present, no built-in module.<id> flag (client-only: {', '.join(client_flags) or 'none'})"
+
+                def _pair_core_node():
+                    node_mark = site.mark()
+                    node = pair_node(core, head, node_blocks, release, work, env)
+                    node_asked = site.since(node_mark, client_ip=core.ip)
+                    check(not full_names(node_asked), f"the core node install asked for a full edition file: {full_names(node_asked)}")
+                    check(f"/dl/core-persona-node-{PLAT}.gz" in node_asked and f"/dl/core-persona-link-{PLAT}.gz" in node_asked
+                          and f"/dl/{release['version']}/core-manifest.json" in node_asked,
+                          f"the core node install asked for {node_asked}")
+                    return f"node: {node['id']} paired and online over Persona Link; core persona-node and persona-link"
+
+                # Binary verification, hello feature check, browser sign-in, and node pairing are independent once the
+                # core hub passes its documented checks; only _pair_core_node hits the local package site.
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as cpool:
+                    bin_f = cpool.submit(_verify_core_binaries_and_version)
+                    hello_f = cpool.submit(_verify_hello)
+                    signin_f = cpool.submit(browser_sign_in, core)
+                    node_f = cpool.submit(_pair_core_node)
+                    bin_f.result()
+                    logs.append(hello_f.result())
+                    logs.append(signin_f.result())
+                    logs.append(node_f.result())
+                logs.append("core edition: installed by the document, hub and manager run, modules: loaded none")
+                return head, logs
+
+            core_inst_f = prep_pool.submit(run_core_install_and_checks)
             head, core_logs = core_inst_f.result()
-            full_log = full_inst_f.result()
+            full_log = full_inst_holder[0].result()
         for line in core_logs:
             print(line, flush=True)
         print(full_log, flush=True)
@@ -784,6 +991,7 @@ def main():
         print(f"core-install: timed out waiting for {e}", file=sys.stderr)
     finally:
         signal.alarm(0)
+        _clear_overall_deadline()
         if site:
             site.close()
         if args.keep:

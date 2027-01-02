@@ -23,6 +23,7 @@ var movedClusters = []struct {
 	filePrefixes   []string
 	names          []string
 }{
+	{"node", "node/runtimehost/companions", []string{"kirobridge", "opencodebridge", "agybridge", "agydesktopbridge"}, []string{"companionHello", "companionAdmission", "kiroBridge", "opencodeBridge", "agyBridge", "agyDesktopBridge", "replacesInstance"}},
 	{"node", "node/clipshare", []string{"clipshare"}, nil},
 	{"node", "modules/phone-extra/nodeiphone", []string{"iphone"}, nil}, // moved on into the phone-extra module (#14258)
 	{"node", "node/nodekit", nil, nil},                                  // helpers shared by the clusters: no file prefix, names only
@@ -49,6 +50,13 @@ var movedClusters = []struct {
 	// runner_handover.go owns the concrete RecordStore singleton, assistant.go uses Owner, and
 	// resident_reload.go plus resident_transport{,_unix,_other}.go stay root.
 	{"node", "node/resident", nil, nil},
+	// Runtime connection identity, cross-connection session ownership, read-only start windows, worker attestation,
+	// and per-runtime presence/claims state (#33387). The root package talks to Directory and Conn solely through
+	// exported methods and value snapshots; the old unexported registry/conn types and runtimes_registry.go stay out.
+	{"node", "node/resident/runtimeowner", []string{"runtimes_registry"}, []string{
+		"Directory", "Conn", "runtimeConn", "runtimeRegistry",
+		"runtimeHello", "runtimeLauncher", "runtimeWorkspace", "runtimeTraits",
+	}},
 	// The unified Agent execution contracts (Wave 1 Track D1, #33403): the purpose-aware launcher resolver, the typed
 	// Registry and the orthogonal capability interfaces (ModelInvoker, Starter, Sender, Discoverer, HistoryReader,
 	// UsageReader, HookInstaller, Checkpointer, Restorer, …). node root consumes them through eleven files (modelrun.go
@@ -78,7 +86,7 @@ var movedClusters = []struct {
 	// The local-extension coarse domain (W8-1b #33387) absorbs the former node/mcpcatalog micro-package whole
 	// (CacheKey/Query/Snapshots and the prepare/evict/clear path) and the former node/memoryselect micro-package
 	// (guest-only exact memory-file selection), plus the node root's clearest-boundary skill/memory/MCP/plugin pure
-	// cores. mcp_tools_changes.go, local_routes.go and tool_visibility.go stay as root wiring. Probe is in
+	// cores. mcp_tools_changes.go and local_socket.go stay as root wiring. Probe is in
 	// autoScanNameSkip because the root still declares its own launcher Probe type in launcherprobe.go (an unrelated
 	// family probe); the catalog Probe moved to localext.
 	{"node", "node/localext", nil, nil},
@@ -118,6 +126,14 @@ var movedClusters = []struct {
 	// stems are not prefixes; the exact moved names and the claudepeer_ family are.
 	{"node", "node/agentexec/claude", []string{"claude_desktop_envs.go", "claudepeer_other.go",
 		"claudepeer_windows.go", "claudepeer_"}, nil},
+	// The gate owns policy epochs and approvals. The hook and Claude plugin
+	// packages own local requests and plugin interactions, respectively.
+	{"node", "node/larkgate/approval", []string{"larkgate.go", "larkgate_edit.go", "larkgate_env.go"}, []string{"larkCheck", "larkCheckOutcomeCore", "larkCheckOutcome", "assistantLarkEnv", "assistantLarkEnvWithLease", "assistantLarkEnvNamed", "assistantRuntimeEnv", "dispatchReadonlyClassifier"}},
+	{"node", "node/larkgate", []string{"larkgate_refresh.go", "larkgate_host_methods.go"}, []string{"inboxLarkOutbound", "larkCLIOnlyCommand", "larkCLIReadonlyReply"}},
+	{"node", "node/hooks", []string{"scriptcli.go", "local_routes.go", "inbox_policy.go", "hooks.go", "closeout_start.go", "closeout_stop.go", "allowwatch.go"},
+		[]string{"scriptInteractionID", "notifyBodyMost", "cutRunes", "hookInput", "errNodeGone", "toolSummary", "hookFlights", "closeoutBriefs", "allowWatches", "newHookTurns"}},
+	{"node", "node/agentexec/claude/ccplugin", []string{"globalhooks_shim.go", "ccplugin.go", "ccplugin_perm.go", "ccplugin_peer_other.go", "ccplugin_peer_unix.go", "ccplugin_peer_windows.go"},
+		[]string{"installGlobalHooks", "uninstallGlobalHooks", "globalHookEvents", "splitOwned", "stripGroup", "pluginAsks", "pluginAskPane", "pluginAskKeeper", "ccPluginPermDoneRequest", "ccPluginPermissionDone", "ccPluginPermission"}},
 	// Claude Code's ultracode switch (#33387): what was seen of it per process, the queued switch and the command that
 	// makes it. The root keeps ultracodeport.go, which answers what the package asks of the node.
 	{"node", "node/agentexec/claude/ultracode", []string{"ultracode.go", "ultracode_history.go"},
@@ -137,6 +153,18 @@ var movedClusters = []struct {
 	{"node", "node/agentexec/termhost", []string{"hostherdrcore_stream.go", "hostherdrcore_launch.go",
 		"hostherdr_launch.go", "hostherdr_layout.go", "hostherdr_sessions.go", "hostherdr_stream.go",
 		"hostherdr_watch.go", "orca_close_darwin.go", "orca_close_linux.go", "orca_close_other.go"}, nil},
+	// Launch, settlement and runtime-specific bindings.
+	{"node", "node/sessionexec/startflow", []string{"start", "session_clear.go", "archive.go", "sessionhost_external.go"}, []string{"sessionStartParams", "admitCall", "settleSessionStart", "resolveCallAliases", "identityConflict", "callRoute", "startLog", "startRec", "startOp", "keptStart", "externalAdapterState", "externalAdapterTarget", "nativeArchiveResult"}},
+	{"node", "node/resident/hosted", nil, []string{"hostedCompanion", "companionRecord", "runnerHostStream"}},
+	// Common input, ordering and stopping for all terminal drivers.
+	{"node", "node/sessionexec/terminal", []string{"send.go", "sendsafe.go", "send_dialog_refusal.go", "typedstart.go", "firstprompt.go", "workagent_first.go", "worksent.go", "retire.go", "stopped.go"}, []string{"typedStart", "lostPrompts", "lostPrompt", "workFirst", "workSent", "workAgentPaneOwner", "workAgentSwitchOwner", "terminalTurn", "retireActivityGuard", "paneOwner", "a2aIdleKey", "a2aPriorityKey", "a2aPriorityOpts"}},
+	{"node", "node/sessionexec", nil, []string{"admissionKey", "sessionRouteKey", "deliveredNone", "deliveredUnknown", "refusal", "uncertain", "maybeDelivered", "deliveredOf"}},
+	{"node", "node/sessionexec/inputwire", nil, []string{"sendOpts", "paneMessage"}},
+	{"node", "node/agentexec/termhost", []string{"hosttmux.go", "hostherdrcore_program.go"}, []string{"tmuxHost", "herdrCoreHost", "herdrRoute", "herdrSession", "herdrSessions"}},
+	{"node", "node/runtimeextras", nil, []string{"runtimeDispatchCtx"}},
+	// Only the shared close paths moved. Stop, launch and session presentation have separate owners.
+	{"node", "node/agentexec/termhost/reclaim", []string{"finished_close.go", "close_after_exit.go", "close_occupant.go"}, nil},
+	{"node", "node/agentexec/termhost/reclaim", nil, []string{"finishedClock", "herdrTabMark", "finishedPane", "finishedTerminal", "finishedRestState", "keptPaneLook", "terminalOccupant", "orcaShell", "orcaTaskProcess"}},
 	// The lightweight provider/companion/discovery/disk/family/history/pane/resume/transcript cores (#34242) were
 	// extracted as symbols into node/agentexec/light; no root file left wholesale. The root keeps the bridge/wiring files
 	// pi.go, pi_providers.go, pifamily.go, kirobridge.go, opencode.go, opencodebridge.go, paseobridge.go, ompdisk.go,
@@ -155,8 +183,7 @@ var movedClusters = []struct {
 	// Admission is in autoScanNameSkip; every other immediate export is auto-checked.
 	{"node", "node/sessionexec", nil, nil},
 	// The Wave-4 Lark gateway extraction (#34265, #33387) moved thirteen root files into the sibling
-	// internal/larkgate, now internal/node/larkgate after W10-2c. The root keeps the larkgate.go entry plus the
-	// edit/env/host-method/refresh files, gateproxy.go (the *Node side of the gate proxy) and larkcli_runtime.go, so the broad
+	// internal/larkgate, now internal/node/larkgate after W10-2c. The approval and launch files are listed above. The broad
 	// larkgate_ stem is unsafe; each exact moved basename is a prefix and the 375 exported names are additionally
 	// auto-checked.
 	{"node", "node/larkgate", []string{"larkcli_flags_generated.go", "larkcligate.go", "lark_family.go",
@@ -181,11 +208,10 @@ var movedClusters = []struct {
 	// W8-2c (#33387) folded node/bgmatch into the transcript leaf domain as transcript/bgmatch.
 	{"node", "transcript/bgmatch", []string{"bgmatch"}, nil},
 	// The "answer again" turn restart moved whole from assistant_answer_again.go (#29817); assistant.go,
-	// assistant_start.go, hooks.go and node.go keep the turn wiring.
+	// assistant_start.go, hook_socket.go and node.go keep the turn wiring.
 	{"node", "node/turnresume", []string{"assistant_answer_again"}, nil},
 	// The Lark permission-tier gateway and its pass/readonly/redact parts were retired from the root and re-homed in
-	// larkgateport (#16558, retirement #33414); larkgate.go, hooks.go, larkcli_runtime.go and the larkgate_host_methods/
-	// usage files stay root. The permission_tier_gateway family must not reappear.
+	// larkgateport (#16558, retirement #33414). The permission_tier_gateway family must not reappear.
 	{"node", "node/larkgateport", []string{"permission_tier_gateway"}, nil},
 
 	// --- Other recent symbol extractions from surviving node-root files (names-only locks) ---
@@ -226,21 +252,25 @@ var movedClusters = []struct {
 	{"node", "node/steerrest", nil, nil},
 	// Subagent lifecycle (#32111) extracted from the retained subagents.go and assistant_*.go shell.
 	{"node", "node/subagentlife", nil, nil},
+	// Finished subagent/workflow run token usage (#33387) is an application owner under subagentlife; the root
+	// agent_usage.go moved whole, while its Node push integration tests stay in root.
+	{"node", "node/subagentlife/agentusage", []string{"agent_usage.go"}, nil},
 	// The security-gate coarse domain (W8-1d #33387) absorbs the former node/readonlyguard micro-package whole (the
 	// pre-execution read-only command classifier, plan-then mode validation and the per-command Check* family), the
 	// former node/vizguard micro-package (fail-closed visualization fragment path/symlink/extension/size checks), and
 	// the node root's pure secret-redaction engine (secgate.SecretScrubber). W8-2b-1 #33387 moved the inbox read-only Bash
 	// four-layer classifier (L0 precheck, mvdan AST whitelist, command/subcommand allowlists, operand and recursive
 	// credential scans) into secgate behind the InboxBashHost / InboxGateVerdict port; the root keeps the thin
-	// *Node adapter that binds real path/secret predicates and maps the precomputed Lark verdict. The node root
-	// command-gate rule engine and the Codex sandbox guard stay in the root for now: they close over the Lark gate
-	// shim (a would-be secgate→larkgate import cycle) and the Codex launch wiring, and move with later W8-2b
-	// boundary work. The automatic export check locks every secgate export out of the root.
-	{"node", "node/secgate", nil, nil},
+	// *Node adapter that binds real path/secret predicates and maps the precomputed Lark verdict. The agent sandbox and execution
+	// boundaries live in secgate. Read-only launch, report grants and socket checks belong to readonlyreport.
+	{"node", "node/secgate", []string{"agentsandbox.go"}, nil},
+	{"node", "node/secgate/readonlyreport", []string{"readonly_reports.go", "readonly_start.go", "readonly_tools_other.go", "readonly_tools_windows.go"}, []string{"readonlyReportArgs", "codexReadonlyConflict", "refreshReadonlySocket", "readonlySocketRestricted"}},
 	// How a secret reaches a command or an Agent (#33387): the hand-offs' keys, tickets, values and scrubber, the password
 	// card's commands and the 1Password CLI gate, with all their state. The root keeps secrets_rpc.go, which hands over
 	// the requests, whether the node is resident and what it knows of a launcher.
 	{"node", "node/secgate/secrets", []string{"op_gate", "secretenv", "secretrun", "secret_fill"}, nil},
+	{"node", "node/secgate/paths", []string{"pathguard", "writeguard"}, nil},
+	{"node", "node/secgate/tools", []string{"clicall", "tool_visibility"}, nil},
 	// The ego browser program moved whole into the optional computer-use module (W8-2a #33387): browser.go and the
 	// browser_cookies/fill family now live in modules/computer-use/nodebrowser, behind the strongly typed
 	// node/computerport BrowserBridge. The root keeps browser_bridge.go (the bridge lookup plus the machine-wide
@@ -280,6 +310,17 @@ var movedClusters = []struct {
 	{"node", "node/workspace", nil, nil},
 	// Transcript index store (#33309) and tail reader (#8026) extracted while the root transcript files remain callers.
 	{"node", "node/transcriptindex", nil, nil},
+	// The connection owns claims and the ordered list pass. Transcript metadata
+	// and the live stream have separate lifetimes from terminal execution.
+	{"node", "node/resident/sessionlist", []string{"sessions.go", "sessions_", "session_routes.go", "list_round.go"},
+		[]string{"unplaced", "sessionList", "sessionListIn", "offlineCache", "forgetOfflineScan", "searchSlot", "listFS", "markInterrupted", "liveTaken"}},
+	{"node", "node/transcriptindex/metadata", []string{"bgscan.go", "session_meta.go", "model_refusal.go", "meta_prune.go", "toolloop.go"},
+		[]string{"quickMeta", "turnFailure", "bgScan", "bgSeen", "readQuickMeta", "metaPruneAt", "toolLoopScan", "snippet"}},
+	{"node", "node/transcriptindex/stream", []string{"echo.go", "transcript_files.go", "session_watch.go", "text_lang.go"},
+		[]string{"echoAfter", "echoCheck", "noTranscript", "recordEchoStart", "markTextLang", "watch", "rolloutReader"}},
+	// Live reply batches and their machine switches (#33387) own their state and rules in the application
+	// livereply package; the root keeps livereply_wire.go with the Node hook/push wiring only.
+	{"node", "node/transcriptindex/livereply", []string{"livereply.go"}, nil},
 	// W8-2c (#33387) folded the flat node/transcripttail reader into sessionexec/transcripttail; W10-2g moved it to
 	// node/sessionexec/transcripttail.
 	{"node", "node/sessionexec/transcripttail", nil, nil},
@@ -305,7 +346,7 @@ var movedClusters = []struct {
 	// node/codexdesktop compatibility shell: callers now import the implementation directly at node/agentexec/codex/codexdesktop.
 	{"node", "node/agentexec/codex/codexdesktop", nil, nil},
 	{"node", "node/codexrewrite", nil, nil},
-	{"node", "node/codexspare", nil, nil},
+	{"node", "node/agentexec/codex/codexspare", nil, nil},
 	// Echo matching (#34102), git hunk staging (#33223), exact batch-approval gate (#33796), optional launch hook
 	// (#31362) and permission-mode runtime extras (#30756) each extracted from retained send/scan, git-tool, lark
 	// message, launch and runtimehost/runtimes root files. W8-1a (#33387) folded the flat node/githunk micro-package
@@ -322,11 +363,258 @@ var movedClusters = []struct {
 		"deliveryRepoRef", "splitDeliveryRepository", "requestDeliveryRepo", "deliveryOriginMatches"}},
 	{"assistant", "chatsearch", []string{"search_text"}, nil},
 	{"assistant", "assistant/saved", []string{"saved_"}, nil},
-	{"assistant", "../extensions/knowledge-history", []string{"kb_history"}, nil}, // moved on into the portable driver (#31852)
-	{"knowledgeuihost/historyadapt", "../extensions/knowledge-history", []string{"pace", "retry", "media_staging", "status", "tools", "call", "source", "anchor", "run"}, nil},
+	{"assistant", "../../extensions/knowledge-history", []string{"kb_history"}, nil}, // moved on into the portable driver (#31852, bundled copy retired in #51770)
+	{"knowledgeuihost/historyadapt", "../../extensions/knowledge-history", []string{"pace", "retry", "media_staging", "status", "tools", "call", "source", "anchor", "run"}, nil},
 	{"assistant", "assistant/archiverecovery", []string{"kb_archive_recovery"}, nil},
 	{"assistant", "assistant/kbsent", []string{"kb_sent"}, nil}, // into the knowledge-ui module, now knowledge-history (#14407), back to the core as its own package (#16266)
 	{"db", "assistant/repositorystore", []string{"todo_repositories", "workspace_naming", "task_workspaces"}, nil},
+	// Supervised background jobs persistence (#34788, #52567): the first bounded-context store extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d), removing internal/bgjobwire from internal/db.
+	{"db", "assistant/bgjob/jobstore", []string{"supervised_jobs"}, []string{
+		"ErrJobChanged", "jobColumns", "managementMode",
+		"SupervisedJobsByProbe", "SupervisorJobs", "SupervisedJob", "SupervisedJobByDedupKey",
+		"DueSupervisedJobs", "SupervisedJobsWritable", "SaveSupervisedJob", "WakeSupervisedJobs",
+	}},
+	// Quick-capture persistence (#34788, #52623): extracted out of internal/db onto db.Executor / db.NewExecutor(d)
+	// directly implementing captureswire.Store, removing internal/captureswire and db.CapturesWireStore from internal/db.
+	{"db", "assistant/captures/capturestore", []string{"captures.go", "captures_wire.go"}, []string{
+		"Capture", "CaptureFilter", "CapturesWireStore", "NewCapturesWireStore",
+		"captureColumns", "scanCapture", "nullJSON",
+		"toWireCapture", "fromWireCapture", "toDBCaptureFilter", "toWireCaptureFilter",
+		"toDBStatuses", "toWireStatuses",
+		"InsertCapture", "Captures", "CapturesToSort", "SetCaptureResult",
+	}},
+	// Workspace board, activity journal, and machine snapshot persistence (#34788, #52638): extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d), removing internal/workspaceboard from internal/db.
+	{"db", "workspaceboard/boardstore", []string{"workspace_board"}, []string{
+		"ErrWorkspaceBoardConflict", "seedWorkspaceBoard", "readWorkspaceBoard", "decodeWorkspaceBoard",
+		"WorkspaceBoard", "WorkspaceBoardInUse", "SaveWorkspaceBoard",
+		"WorkspaceBoardActivity", "WorkspaceBoardActivityDetail",
+		"ListWorkspaceSnapshots", "SaveWorkspaceSnapshot",
+	}},
+	// KB durable source events and consumer retain checkpoints (#34788, #52689): extracted out of internal/db
+	// onto db.Executor / db.NewExecutor(d) and db.FencedWriteTx, removing internal/kbwire from internal/db.
+	{"db", "kb/eventstore", []string{"kb_durable_events", "kb_retain_checkpoint"}, []string{
+		"AppendKBDurableEvents", "KBDurableEventFrontier", "KBDurableEventsAfter",
+		"KBEventCheckpoint", "AdvanceKBEventCheckpoint",
+		"KBRetainCheckpoint", "KBRetainPurgeCandidates",
+		"SaveKBRetainProgress", "DiscardKBPurgeRetainProgress",
+	}},
+	// Token usage persistence (#34788, #52748): machine_usage, usage_dirs, usage_backfill, direction spans, and
+	// usage_session_shards extracted out of internal/db onto db.Executor / db.NewExecutor(d) and db.WriteBatches,
+	// removing internal/usagemeter from internal/db. usage_task_outcomes.go stays in internal/db solely for
+	// TodoSupervisionReviewsByIDs (todo_supervision), so only the three moved usage-table methods are locked there.
+	{"db", "devices/usagestore", []string{"usage.go", "usage_replay.go", "usage_directions.go"}, []string{
+		"UsageMinuteStep", "UsageRolledStep", "UsageHourStep",
+		"UsageWrite", "UsageRow", "UsageBy", "UsageSum", "UsageByMachine", "UsageByAgent", "UsageByModel",
+		"UsageSpan", "UsageDirRow", "UsageDirSpan", "UsageBackfill",
+		"UsageMeteredBefore", "UsageZstBackfillAgents", "UsageBackfillRecord", "UsageBackfillRecordFor",
+		"UsageDirectionSpan", "UsageBucketRow", "UsageSessionShardRow",
+		"AddUsage", "RecentRuntimeUsage", "PutUsage", "PutUsages",
+		"RollupUsage", "RollupUsageHours", "PruneUsage",
+		"UsageSeries", "UsageSpans", "UsageDirs", "PutUsageDirs", "UsageDirSpans",
+		"PutUsageBackfill", "PutUsageBackfillZst",
+		"UsageDirectionSpans", "UsageBucketsRange", "UsageSessionShardsRange", "DeleteUsageSessionShardsBefore",
+	}},
+	// L0 NodeGraph persistence (#34788, #52878): nodes, connections, and nodegraph_signals extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d) and db.BeginTxWithOptions, removing internal/nodegraphwire
+	// and (*DB).NodeGraph() from internal/db.
+	{"db", "nodegraph/pgstore", []string{"nodegraph"}, []string{
+		"NodeGraphStore", "NodeGraph",
+		"GetGraphNode", "ListGraphNodes", "UpsertGraphNode",
+		"ListGraphConnections", "PutGraphConnection", "RemoveGraphConnection", "RemoveGraphConnections", "GraphGrantEdges",
+		"CommitGraph", "ClaimDueSignals", "RetrySignalAfter", "DiscardSignal", "ListGraphSignals",
+	}},
+	// Workflow budget ledgers, session watermarks, and global spending-cap windows (#34788, #52879): extracted out
+	// of internal/db onto db.Executor / db.NewExecutor(d) and package-level db.WriterLeaseInfo /
+	// db.CheckWriterLeaseEpochTx helpers.
+	{"db", "workflowbudget/budgetstore", []string{"workflow_budgets"}, []string{
+		"ErrWorkflowBudgetCompleted",
+		"WorkflowBudgetScope", "WorkflowBudgetReserveParams", "WorkflowUsageParams", "WorkflowBudgetResult",
+		"ReserveWorkflowBudget", "RecordWorkflowUsage", "ReconcileWorkflowSessionUsage",
+		"ReleaseWorkflowReservation", "LoadWorkflowBudget", "ListWorkflowBudgets", "ResumeWorkflowBudget",
+		"LoadSpendCapWindow", "SpendCapWriter",
+		"UpsertSpendCapWindow", "UpsertSpendCapWindowAtEpoch", "UpsertSpendCapWindows",
+	}},
+	// Outbound target aliases and the sent-as-user ledger (#34788, #52939): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d) and db.FencedWriteTx, removing internal/connectorwire from internal/db.
+	{"db", "connector/sentstore", []string{"outbound_aliases", "sent_as_user"}, []string{
+		"ErrInvalidTargetAlias",
+		"SentAsUser", "SentAsUserDefault", "SentAsUserMost",
+		"OutboundTargetAliasEndpoint", "OutboundTargetAlias", "CanonicalizeOutboundTargetAlias",
+		"SendFactTargetFilter", "SendFactQuery", "MergeSentAsUserTargetAddOnly",
+		"UpsertOutboundTargetAlias", "ExpandOutboundTargetAliases",
+		"ExpandOutboundTargetAliasesForDefaultAccount", "ListOutboundTargetAliases",
+		"RecordSentAsUser", "RecordSentAsUserIntent",
+		"SetSentAsUserOutcome", "SetSentAsUserResult", "SetSentAsUserSettlement", "SetSentAsUserSettlementSeq",
+		"ReconcilePendingSentAsUser",
+		"SentAsUsers", "SentAsUsersForInteractions", "SentAsUsersForArchive",
+		"HasSentAsUserMessage", "PruneSentAsUser", "SentAsUserByID", "MarkSentAsUserRecalled",
+		"PendingSentAsUsers", "PendingSentAsUsersAfter", "CurrentSentAsUserSeq",
+		"QuerySendFacts", "SentAsUserWatermark",
+	}},
+	// Source subscriptions persistence (#34788, #52977): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d) and db.FencedWriteTx.
+	{"db", "subscriptions/substore", []string{"subscriptions"}, []string{
+		"SubscriptionRow", "SubscriptionSeenRow", "SubscriptionItemRow", "SubscriptionItemsQuery",
+		"Subscriptions", "Subscription", "CreateSubscription", "UpdateSubscription", "UpdateSubscriptionWithPushes",
+		"DeleteSubscription", "DeleteSubscriptionAt", "LeaseSubscription", "SubscriptionSeen",
+		"CommitSubscriptionRun", "SubscriptionItems", "SubscriptionItem", "PruneSubscriptionItems",
+	}},
+	// A2A task persistence (#34788, #53001): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d).
+	{"db", "assistant/a2ahop/a2astore", []string{"a2a"}, []string{
+		"A2ARow", "A2AParticipant", "ErrA2ATargetBusy",
+		"A2ACreate", "A2ARequest", "A2AGet", "A2AList", "A2AUpdate", "A2ACount",
+		"A2AReady", "A2AClaim", "A2ALaunchesForTargets", "A2ADispatches", "A2AWaitingParticipants",
+	}},
+	// Review snapshot persistence (#34788, #53040): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d).
+	{"db", "hub/reviewshares/reviewstore", []string{"review_snapshots.go"}, []string{
+		"ErrReviewNotFound", "ErrReviewCommentNotFound", "ErrReviewCommentParent", "ErrReviewCommentExists",
+		"ReviewSnapshot", "ReviewSnapshotAsset", "ReviewReviewerIdentity", "ReviewComment",
+		"ReviewCommentEvent", "ReviewCommentResolutionUpdate", "ReviewSnapshotInvite",
+		"ReviewCommentDigestBatch", "ReviewSnapshotUpdate", "ReviewSnapshotListScope",
+		"CreateReviewSnapshot", "ListReviewSnapshots", "ListReviewSnapshotsScoped",
+		"ReviewSnapshotByID", "ReviewSnapshotByTokenHash", "UpdateReviewSnapshot", "RevokeReviewSnapshot",
+		"ReviewSnapshotAssetsMeta", "ReviewSnapshotAsset",
+		"ReviewReviewerByCookieHash", "CreateReviewReviewer", "UpdateReviewReviewerName",
+		"IsReviewUnlocked", "RecordReviewUnlock",
+		"ReviewComments", "CreateReviewComment", "UpdateReviewCommentResolution", "ReviewCommentEvents",
+		"CreateReviewInvite", "ListReviewInvites", "ReviewInviteByID", "RevokeReviewInvite", "MarkReviewInviteUsed",
+		"PendingReviewCommentDigests", "MarkReviewSnapshotSeen", "MarkReviewCommentsDigested",
+	}},
+	// Published page state, preview state, guest-append switch, and owner browser session persistence
+	// (#34788, #53072): extracted out of internal/db onto db.Executor / db.NewExecutor(d).
+	{"db", "hub/artifacts/statestore", []string{"artifacts_state.go"}, []string{
+		"ArtifactStateMine", "ArtifactStatePublicRead", "ArtifactStateGuestAppend",
+		"ArtifactStateByOwnerPage", "ArtifactStateByOwnerApp", "ArtifactStateByAssistant", "ArtifactStateByGuest",
+		"ArtifactStateMaxKeyBytes", "ArtifactGuestAppendMaxPrefixBytes",
+		"ErrArtifactStateConflict", "ErrArtifactStateLocked", "ErrArtifactStateQuotaExceeded",
+		"ErrArtifactStateValueTooLarge", "ErrArtifactStateInvalidKey", "ErrArtifactStateInvalidValue",
+		"ErrArtifactStateInvalidScope", "ErrArtifactStateAppendOnly", "ErrArtifactGuestAppendDisabled",
+		"ErrArtifactOwnerSessionInvalid",
+		"ArtifactStateConflictError", "ArtifactStateItem", "ArtifactStateLimits", "ArtifactStateUsage",
+		"ArtifactStateListOptions", "ArtifactStateListPage", "ArtifactStateWrite", "ArtifactStateDelete",
+		"ArtifactStateAppend", "ArtifactOwnerClaim", "ArtifactOwnerSession",
+		"ValidArtifactStateScope", "NewArtifactGuestAppendKey", "ValidArtifactStateKey",
+		"ValidArtifactStatePrefix", "NormalizeArtifactStateValue",
+		"GetArtifactState", "GetArtifactStateMany", "ListArtifactState", "ExportArtifactState",
+		"SetArtifactState", "AppendArtifactState", "DeleteArtifactState", "ClearArtifactState",
+		"SetArtifactGuestAppend", "ArtifactStateUsageFor", "ArtifactStateUsagesForOwner",
+		"ArtifactStateTotals", "ArtifactStateHubTotals",
+		"GetArtifactPreviewState", "GetArtifactPreviewStateMany", "ListArtifactPreviewState",
+		"ArtifactPreviewStateUsage", "SetArtifactPreviewState", "AppendArtifactPreviewState",
+		"DeleteArtifactPreviewState",
+		"CreateArtifactOwnerClaim", "ClaimArtifactOwnerSession", "LookupArtifactOwnerSession",
+		"RevokeArtifactOwnerSession", "RevokeAllArtifactOwnerSessions",
+	}},
+	// Prepared approval lifecycle persistence (#34788, #53109): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d) and db.FencedWriteTx.
+	{"db", "assistant/approvaldurable/approvalstore", []string{"prepared_approvals.go"}, []string{
+		"PreparedApprovalComposing", "PreparedApprovalPending", "PreparedApprovalExecuting",
+		"PreparedApprovalCompleted", "PreparedApprovalDenied", "PreparedApprovalCancelled",
+		"PreparedApprovalWithdrawn", "PreparedApprovalExpired", "PreparedApprovalFailed",
+		"PreparedApprovalUncertain", "PreparedApprovalLifecycle",
+		"SavePreparedApproval", "SavePreparedApprovalTracked",
+		"ReservePreparedApprovalComposing", "CancelComposingPreparedApproval",
+		"ReservePreparedApprovalComposingChecked", "PromotePreparedApprovalFromComposing",
+		"WithdrawPreparedApproval", "GetPreparedApprovalLifecycle",
+		"FindActiveMessageSendByOrigin", "ListActiveMessageSendApprovalsForOrigin",
+		"UpdatePreparedApprovalExpiry", "GetPreparedApproval",
+		"ClaimPreparedApprovalExecution", "FinishPreparedApproval", "ScanPreparedApprovalsByState",
+	}},
+	// Lark user sync persistence and writer-handover table copy (#34788, #53153): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d) and the existing capability_owners methods on *db.DB.
+	{"db", "botport/syncstore", []string{"lark_sync"}, []string{
+		"LarkSyncOutbox", "LarkSyncChat", "LarkSyncDoc",
+		"LarkSyncTenure", "LarkSyncCursors", "DeleteLarkSyncCursors", "LarkSyncIndex",
+		"CommitLarkSyncRun", "LarkSyncOutboxAfter", "LarkSyncDocsSince", "PruneLarkSyncOutbox",
+		"ReadLarkSync", "HandOverLarkSync", "TakeBackLarkSync",
+	}},
+	// Mail account persistence (global and installation-scoped) (#34788, #53160): extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d), removing internal/mailwire from internal/db.
+	{"db", "connector/accountstore", []string{"mail_accounts.go", "mail_accounts_scoped.go"}, []string{
+		"MailAccountRow",
+		"MailAccounts", "ReplaceMailAccounts",
+		"MailAccountsScoped", "ReplaceMailAccountsScoped",
+		"MailClientSettingScoped", "PutMailClientSettingScoped",
+		"ForInstallation",
+	}},
+	// Lock-test persistence (#34788, #53265): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d) and removed from hub.Store.
+	{"db", "hub/push/lockteststore", []string{"lock_tests.go"}, []string{
+		"LockTest",
+		"CreateLockTest", "DueLockTests", "NextLockTestDue", "AttemptLockTest",
+		"ReceiveLockTest", "RecoverLockTests", "PruneLockTests",
+	}},
+	// Held offline messages and new-Agent start queue persistence (#34788, #53291): extracted out of internal/db
+	// onto db.Executor / db.NewExecutor(d).
+	{"db", "devices/heldstore", []string{"held_operations"}, []string{
+		"HeldKindMessage", "HeldKindStart",
+		"HeldWaiting", "HeldSending", "HeldFailed",
+		"HeldUnclear", "HeldRefused", "HeldExpired", "HeldUnconfirmed", "HeldSignedOut",
+		"HeldOperation",
+		"HoldOperation", "HeldOperationOf", "HeldOperations", "RecoverHeldOperations",
+		"ClaimHeldOperation", "SettleHeldOperation", "SettleHeldTry", "DeleteHeldTry",
+		"RetryHeldOperation", "DeleteUnsureHeld", "RenewHeldOperation", "DeleteHeldOperation",
+	}},
+	// Artifact provenance version chains and staged automated writes (#34788, #53321): extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d) and package-level db.CheckProjectionWriterTx /
+	// db.VerifyWriterLease helpers.
+	{"db", "assistant/memorycontrols/provenance/provenancestore", []string{"artifact_provenance.go"}, []string{
+		"ArtifactTextSnapshotMaxBytes", "ArtifactSkillArchiveMaxRawBytes", "ArtifactSkillSnapshotMaxBytes",
+		"ErrArtifactProvenanceNotFound", "ErrArtifactVersionConflict", "ErrArtifactContentTooLarge",
+		"ErrArtifactDigestMismatch", "ErrArtifactStagedAlreadyDecided", "ErrArtifactInvalidInput",
+		"ArtifactProvenanceAppend", "ArtifactProvenanceFilter", "ArtifactProvenanceStageCreate",
+		"ArtifactContentDigest",
+		"AppendArtifactProvenanceVersion", "EraseArtifactHistory",
+		"LatestArtifactProvenanceVersion", "GetArtifactProvenanceVersion",
+		"ListArtifactProvenanceArtifacts", "ListArtifactProvenanceHistory",
+		"CreateArtifactProvenanceStaged", "GetArtifactProvenanceStaged", "ListArtifactProvenanceStaged",
+		"DecideArtifactProvenanceStaged", "ApproveAndAppendArtifactProvenanceStaged",
+	}},
+	// Overview direction question outline persistence (#34788, #53267): extracted out of internal/db
+	// onto db.Executor / db.NewExecutor(d).
+	{"db", "assistant/overviewoutline/outlinestore", []string{"overview_outline.go"}, []string{
+		"OutlineNodeRow", "OutlinePromptConfigRow",
+		"ErrOutlineNodeNotFound", "ErrInvalidOutlineNode", "ErrOutlineNodeProtected",
+		"ListOutlineNodes", "GetOutlineNode", "GetOutlineNodeBySourceKey",
+		"InsertOutlineNode", "EditOutlineNode", "UpdateOutlineNodeAuto",
+		"SetOutlineSubtreeCleared", "ClearReadOutlineNodes",
+		"GetOutlinePromptConfig", "PutOutlinePromptConfig", "DeleteOutlinePromptConfig",
+	}},
+	// Space document persistence (#34788, #53283): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d).
+	{"db", "assistant/spacestore/spacedocstore", []string{"space_docs.go"}, []string{
+		"SpaceDoc", "ErrSpaceDocChanged", "ErrSpaceDocProvisional",
+		"InitSpaceDoc", "ChangeSpaceDoc", "MergeSpaceDoc",
+		"MarkSpaceSynced", "SpaceNodeSync", "SpaceDocHistory",
+		"ProvisionalSpaces", "RotateSpaceEpoch",
+	}},
+	// Phone write queue persistence (#34788, #53461): extracted out of internal/db onto db.Executor /
+	// db.NewExecutor(d) and removed from hub.Store.
+	{"db", "hub/phonewrite/phonewritestore", []string{"phone_write_queue.go"}, []string{
+		"PhoneWritePendingLimit", "PhoneWriteHistoryLimit", "PhoneWriteArgsLimit",
+		"PhoneWriteResultLimit", "PhoneWriteRetention",
+		"ErrPhoneWriteQueueFull", "PhoneWrite",
+		"FindQueuedPhoneWrite", "EnqueuePhoneWrite", "PhoneWrites", "QueuedPhoneWrites",
+		"ClaimPhoneWrite", "FinishPhoneWrite", "CancelPhoneWrite", "RecoverPhoneWrites",
+	}},
+	// Stop-loss directive persistence (#34788, #53485): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d), db.CheckProjectionWriterTx, and db.BeginTxWithOptions.
+	{"db", "stoploss/stoplossstore", []string{"stoploss_directives.go"}, []string{
+		"ActivateStopLossDirective", "ClearStopLossDirective", "ExpireStopLossDirectives",
+		"ActiveStopLossSnapshot", "ListStopLossDirectives",
+	}},
+	// Project review delivery persistence (#34788, #53491): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d).
+	{"db", "assistant/projectreview/projectreviewstore", []string{"project_review.go"}, []string{
+		"ProjectReviewDelivery",
+		"RecordProjectReview", "NextProjectReview", "RetryProjectReview", "SettleProjectReview",
+		"ReserveProjectReviewHistory", "DowngradeProjectReview",
+		"BeginProjectReviewSend", "ConfirmProjectReviewSend", "AdvanceProjectReviewHistory",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",
@@ -361,7 +649,7 @@ var movedClusters = []struct {
 	// availability and health files that stay too are named in scripts/assistant_extract/schedule.map.
 	{"assistant", "assistant/schedule", []string{"schedule.go", "schedule_briefing_preflight", "schedule_cas",
 		"schedule_check", "schedule_consent", "schedule_cron", "schedule_delivery", "schedule_dispatch", "schedule_execution",
-		"schedule_failure_notices", "schedule_grant", "schedule_input", "schedule_limit_retry", "schedule_model",
+		"schedule_failure_notices", "schedule_rounds", "schedule_input", "schedule_limit_retry", "schedule_model",
 		"schedule_push", "schedule_quiet", "schedule_skip_next", "schedule_space", "schedule_state", "schedule_streak",
 		"schedule_tier", "schedule_todo.go", "schedule_wake_on", "delayed_waits"}, nil},
 	// The availability component (#24055): the owner's wait for a reply, what the rounds are spent on, the queue
@@ -394,7 +682,7 @@ var movedClusters = []struct {
 	{"assistant", "assistant/agentnaming", []string{"agent_naming.go", "agent_naming_receipt", "agent_naming_request",
 		"agent_naming_tool", "desktop_start_naming"}, nil},
 	// The owner style component (#7891): the owner's own words as style samples for a reply draft and the outbound
-	// tone adaptation. inbox_visibility.go keeps the accessor and the inbox's visibility rules, and kernel/assembly
+	// tone adaptation. inbox_visibility.go keeps the accessor, and inbox/assist/access owns the item visibility rules; kernel/assembly
 	// supplies the Host and registers the tone route through kernel/seam; neither matches a prefix. The root's
 	// integration tests of both keep their files' names.
 	{"assistant", "assistant/ownerstyle", []string{"owner_style_samples", "outbound_tone"}, nil},
@@ -452,7 +740,7 @@ var movedClusters = []struct {
 	{"assistant", "assistant/northstar", []string{"north_star.go", "north_star_cli"}, nil},
 	// The kept owner messages (#7891): an owner's message the hub could not hand a conversation, saved, sent once the
 	// conversation can start, looked for when its first attempt's outcome is unknown, and its retry and drop routes.
-	// relay_later.go keeps construction, the shared lock and the supervisor-settle entries; kernel/assembly supplies
+	// quiet_messages.go keeps construction, the shared lock and the supervisor-settle entries; kernel/assembly supplies
 	// the Host and registers the routes and loop through kernel/seam. None matches a prefix.
 	{"assistant", "assistant/undelivered", []string{"undelivered.go"}, nil},
 	// The notifications log (#7891): the durable log of notify_user's and the scheduled tasks' pushes, the scheduled
@@ -1191,8 +1479,8 @@ var movedClusters = []struct {
 	// library inboxsend. The root keeps lowercase forwarders (legacyReplyPolicyConfig,
 	// replyPolicyConfigOf, validReplyRoute, validReplyPolicyConfig, strictReplyPolicyCategory,
 	// strictReplyPolicyClassifierOutput, compileReplyPolicy and replyRoute's legacy branch) so
-	// call sites and root white-box/integration tests stay untouched; inbox_reply_policy.go
-	// remains and matches no file prefix. The root's historical ReplyRoute* constants stay as
+	// call sites and root white-box/integration tests stay untouched; the gates now live in
+	// inbox/assist/reply_policy.go and match no prefix here. The root's historical ReplyRoute* constants stay as
 	// the wire-value aliases and are not in the list.
 	{"assistant", "assistant/inboxsend", nil, []string{
 		"LegacyReplyRouteOwnerDraft", "LegacyReplyRouteBot", "LegacyReplyRouteOwnerOnly", "LegacyReplyRouteNoReply",
@@ -1271,8 +1559,7 @@ var movedClusters = []struct {
 	{"assistant", "assistant/relayfold", nil, []string{
 		"QuoteExcerpt", "QuoteNote", "QuotePlaceName", "QuoteTime",
 		// The relay once-id identity rules (#34788, Lane C2) moved from relay_once.go to relayfold/identity.go.
-		// The root keeps the relayMsg/relayMsgID/... projections and lowercase forwarders; the exported identity
-		// vocabulary must not be redeclared at the root.
+		// The exported identity vocabulary must not be redeclared at the root.
 		"Identity", "NewIdentity", "MessageID", "LegacyMessageID", "SameLegacyContinuation", "MessageIDText",
 	}},
 	// The A2A JSON-RPC admission/error rules (#34788, Lane C2) moved from a2a_http.go to relaypriority/a2a_rpc.go,
@@ -1480,13 +1767,9 @@ var movedClusters = []struct {
 	// window / retry backoff (a2a_delivery.go), the task/body/launch and send-state core (a2a.go), the wake book,
 	// rate/coalesce limits and owner-turn hop verification (a2a_wake.go) and the in-session routing book
 	// (a2a_inturn.go). Those four root files are deleted, so their exact prefixes are locked against return.
-	// The root keeps a thin compatibility bridge: type aliases (a2aTask = a2ahop.Task, a2aWakeBook = a2ahop.WakeBook,
-	// inTurnNote = a2ahop.Note, ...), shared error/sentinel variables, status/window constants and the historical
-	// *Service delegators in a2ahop_delegators.go. kernel/assembly/a2ahop.go owns the a2ahop.Deps adapter over typed
-	// function ports; the root supplies those ports beside the aliases, including the relay-book bodies that must
-	// stay under the root's single relay lock. The not-yet-moved HTTP/tools/resolve/read entry points remain too
-	// (A2A-2). The names below are left under their old root names and must not be redeclared; names that remain as
-	// aliases or lowercase forwarders are intentionally omitted. The old mutable a2aWakeSenderMax package variable
+	// kernel/assembly/a2ahop.go owns the a2ahop.Deps adapter over typed function ports, which the root supplies
+	// (a2ahop_ports.go). The not-yet-moved HTTP/tools/resolve/read entry points remain in the root (A2A-2). The names
+	// below are left under their old root names and must not be redeclared. The old mutable a2aWakeSenderMax package variable
 	// became a2ahop.WakeSenderMax (overridable via WakeBook.SenderMax for tests), so its old root name is locked too.
 	{"assistant", "assistant/a2ahop", []string{
 		"a2a_delivery.go", "a2a.go", "a2a_wake.go", "a2a_inturn.go",

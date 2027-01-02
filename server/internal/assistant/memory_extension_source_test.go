@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr"
@@ -266,7 +267,7 @@ func TestAgentStartMemory(t *testing.T) {
 	if !strings.Contains(got, extQAMain.Text) || strings.Contains(got, extQAFinance.Text) || strings.Contains(got, extQAFinanceUntagged.Text) || s.agentStartMemory(ctx, "qa-other", query) != "" {
 		t.Errorf("agent start = %q; another computer may have received memory", got)
 	}
-	if got := s.withProjectContextForTodo(ctx, "qa-machine", "", "", Todo{}, query); !strings.HasSuffix(got, "\n\n"+query) || !strings.Contains(got, extQAMain.Text) {
+	if got := s.withProjectContextForTodo(ctx, "qa-machine", "", "", todobook.Todo{}, query); !strings.HasSuffix(got, "\n\n"+query) || !strings.Contains(got, extQAMain.Text) {
 		t.Errorf("first message = %q", got)
 	}
 	setSettings(t, s, func(v *Settings) { v.MemoryApplicability, v.MemoryHandoffStanding = ptr(true), ptr(true) })
@@ -584,7 +585,7 @@ func TestMemorySceneProviderAndTool(t *testing.T) {
 	s, _, st, _ := memoryAssembleService(t)
 	s.setStore(func() Store { return &entriesMemStore{infoCategoryMemStore: st} })
 	r := &kbtoolstest.SceneReader{Scene: []extmgr.MemorySourceRead{{Extension: "qa", SceneMatched: true, Pages: qaMemoryPage(
-		wire.MemoryEntry{ID: "answer", Layer: "stance", Domain: "work", Text: "verify assumptions", Topic: "milestone", Status: "active", SpeakerVerified: proto.Bool(false)},
+		wire.MemoryEntry{ID: "answer", Layer: "stance", Domain: "work", Text: "verify assumptions", Topic: "milestone", Status: "active", SpeakerVerified: wire.MemorySpeakerVerifiedFalse},
 		wire.MemoryEntry{ID: "unrelated", Layer: "fact", Domain: "health", Text: "private example", Topic: "milestone", Status: "active"},
 		wire.MemoryEntry{ID: "elsewhere", Layer: "stance", Domain: "work", Text: "outside project", Topic: "milestone", Status: "active", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "other"}}}},
 	)}}}

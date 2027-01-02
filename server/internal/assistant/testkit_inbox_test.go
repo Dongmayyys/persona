@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -20,8 +19,12 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -1688,7 +1691,7 @@ func forwardInbox(t *testing.T, s *Service, f *fakeHub, vis *assistantwire.Inbox
 }
 
 // prForwardHub is forwardHub with an Agent task (session sec00001 on box) whose PR is example/repo pull 777.
-func prForwardHub(t *testing.T, vis *assistantwire.InboxVisibilityConfig) (*Service, *fakeHub, *fakeInbox, Todo) {
+func prForwardHub(t *testing.T, vis *assistantwire.InboxVisibilityConfig) (*Service, *fakeHub, *fakeInbox, todobook.Todo) {
 	t.Helper()
 	s, f, in, _ := forwardHub(t, vis)
 	todoPR := agentTask(t, s, f)
@@ -2241,20 +2244,16 @@ func githubItem(id, kind string, n string) *record.InboxItem {
 }
 
 // setTodoPRURL points each of todos at the pull request prURL.
-func setTodoPRURL(s *Service, prURL string, todos ...Todo) {
-	s.todos.mu.Lock()
+func setTodoPRURL(s *Service, prURL string, todos ...todobook.Todo) {
 	for _, td := range todos {
-		if cur := s.todos.todos[td.ID]; cur != nil {
-			cur.PRURL = prURL
+		if _, ok := s.book().Resident(td.ID); ok {
+			bookEditFull(s, td.ID, func(t *todobook.Todo) { t.PRURL = prURL })
 		}
 	}
-	s.todos.mu.Unlock()
 }
 
 func setNotes(s *Service, id, notes string) {
-	s.todos.mu.Lock()
-	s.todos.todos[id].Notes = notes
-	s.todos.mu.Unlock()
+	bookEditRow(s, id, func(t *todobook.Todo) { t.Notes = notes })
 }
 
 func putItems(s *Service, items ...*record.InboxItem) {
@@ -2733,10 +2732,8 @@ func (ct *callTest) report(id, body string) {
 	}
 }
 
-func keptFor(s *Service, to string) []relayMsg {
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	return slices.Clone(s.relays.st.Later[to])
+func keptFor(s *Service, to string) []relay.Message {
+	return laterFor(s, to)
 }
 
 type fakeToneModel struct {

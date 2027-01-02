@@ -17,9 +17,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -69,7 +72,7 @@ func TestCodexPermissionModesReachThreadAndTurn(t *testing.T) {
 						return n.sourcePermissionIn([]int{os.Getpid()}, p.ID(), "task_spawn", json.RawMessage(`{}`))
 					}
 					proof := read()
-					if proof.Class != permissionClass(tc.mode) {
+					if proof.Class != nodekit.PermissionClass(tc.mode) {
 						t.Fatalf("thread and turn proof: %+v", proof)
 					}
 					asked := nodekit.Owners{} // before another process takes the conversation, under the same id
@@ -103,7 +106,7 @@ func TestCodexPermissionModesReachThreadAndTurn(t *testing.T) {
 						if err := askCodex(t.Context(), n, c, "", "policy check", nil); err != nil {
 							t.Fatal(err)
 						}
-						if got := read(); got.Class != permissionClass(tc.mode) {
+						if got := read(); got.Class != nodekit.PermissionClass(tc.mode) {
 							t.Fatalf("the new turn's proof: %+v", got)
 						}
 					}
@@ -259,7 +262,7 @@ func TestCodexPersistedModeSurvivesRestartAndAppliesNextTurn(t *testing.T) {
 	n.state = newRecords()
 	recordtest.Load(n.state, map[string]recordtest.Row{testThread: restored, other: untouched})
 	resetSettingsBook(n)
-	if mode, _ := n.currentModes(testThread, quickMeta{mode: "untrusted", sandbox: "workspace-write", modeAt: time.Now().Add(time.Hour)}); mode != proto.ModeBypass {
+	if mode, _ := n.currentModes(testThread, metadata.FromTail(transcripttail.QuickMeta{Mode: "untrusted", Sandbox: "workspace-write", ModeAt: time.Now().Add(time.Hour)})); mode != proto.ModeBypass {
 		t.Fatalf("old rollout overrode persisted mode: %s", mode)
 	}
 	codexEvent(t, c, "turn/completed", map[string]any{"threadId": testThread, "turn": map[string]string{"id": "active-turn", "status": "completed"}})
@@ -273,7 +276,7 @@ func TestCodexPersistedModeSurvivesRestartAndAppliesNextTurn(t *testing.T) {
 	if err := json.Unmarshal(f.sent("thread/resume")[0].Params, &resumed); err != nil {
 		t.Fatal(err)
 	}
-	if resumed.ApprovalPolicy != "never" || resumed.ThreadID != testThread || n.transcriptPath(testThread) != rollout {
+	if resumed.ApprovalPolicy != "never" || resumed.ThreadID != testThread || n.TranscriptPath(testThread) != rollout {
 		t.Fatalf("persisted resume changed identity or policy: %+v", resumed)
 	}
 	for _, mode := range []string{proto.ModeBypass, "default", "auto", "plan", "acceptEdits"} {
@@ -459,7 +462,7 @@ func assistantSettings(t *testing.T) codexapptest.AssistantSettings {
 		SetModes: n.setModes,
 		Mode:     n.codexPermissionMode,
 		Code:     refusalCode,
-		Rows:     func() []proto.Session { return n.assistantSessionsIn(nil) },
+		Rows:     func() []proto.Session { return n.AssistantSessionsIn(nil) },
 		Deliver:  func(text string) error { return askCodex(t.Context(), n, c, "", text, nil) },
 		Sent: func(method string) []json.RawMessage {
 			var out []json.RawMessage
@@ -481,4 +484,14 @@ func TestCodexAssistantPermissionWhileAwaitingApproval(t *testing.T) {
 
 func TestCodexAssistantPermissionUnproven(t *testing.T) {
 	codexapptest.CheckAssistantPermissionUnproven(t, assistantSettings)
+}
+
+func codexEvent(t *testing.T, c *nodeassistant.CodexConn, method string, params map[string]any) {
+	t.Helper()
+	b, err := json.Marshal(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var owner *Node // the connection's own
+	owner.codexNotified(c, method, b)
 }

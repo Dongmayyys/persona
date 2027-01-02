@@ -72,7 +72,7 @@ func (c *Component) exclusiveRun(items []proto.Item, run ScheduleRun, key string
 func (c *Component) evaluateDetachedConclusion(ctx context.Context, t Task, run ScheduleRun, machine string, sess proto.Session, verifiedItems []proto.Item, main string, known bool) scheduledrun.DetachedEval {
 	items, itemsOK := verifiedItems, len(verifiedItems) > 0
 	if !itemsOK {
-		items, itemsOK = c.host.LastTurnItems(ctx, machine, run.SessionID)
+		items, itemsOK = c.lastTurnItems(ctx, machine, run.SessionID)
 	}
 	var cur proto.Session
 	var curOK bool
@@ -96,7 +96,7 @@ func (c *Component) prepareDetachedConclusionSummary(ctx context.Context, t Task
 	if t.PageID != "" || run.ID == "" || run.SessionID == "" || c.host.Store() == nil || !ok || !dh.MainBackgroundToNotifications(ctx) {
 		return "", false
 	}
-	main, known := c.host.KnownMain(ctx)
+	main, known := c.knownMain(ctx)
 	ev := c.evaluateDetachedConclusion(ctx, t, run, machine, sess, verifiedItems, main, known)
 	return ev.Clipped(), ev.Eligible()
 }
@@ -115,7 +115,7 @@ func (c *Component) relayConclusionVerified(ctx context.Context, t Task, run Sch
 	if !relayEnabled && !(detached && failure == "") {
 		return true
 	}
-	main, known := c.host.KnownMain(ctx)
+	main, known := c.knownMain(ctx)
 	if failure == "" && known && main != "" && run.SessionID != "" && run.SessionID == main {
 		return true
 	}
@@ -138,7 +138,7 @@ func (c *Component) relayConclusionVerified(ctx context.Context, t Task, run Sch
 				rawConclusion = scheduledrun.ConclusionText(verifiedItems, true, "")
 			}
 		} else {
-			items, itemsOK := c.host.LastTurnItems(ctx, machine, run.SessionID)
+			items, itemsOK := c.lastTurnItems(ctx, machine, run.SessionID)
 			if requireProvenance {
 				if itemsOK && c.exclusiveRun(items, run, t.StateRunKey) {
 					rawConclusion = scheduledrun.ConclusionText(items, true, "")
@@ -159,7 +159,7 @@ func (c *Component) relayConclusionVerified(ctx context.Context, t Task, run Sch
 	}
 	if failure != "" {
 		if slices.Contains(failureCovered, true) {
-			if to, ok := c.host.ScheduleFailureTarget(ctx, t); ok && to == main {
+			if to, ok := c.scheduleFailureTarget(ctx, t); ok && to == main {
 				if c.host.Store() != nil {
 					_ = c.syncRunConclusionRelayed(ctx, run, true)
 				}

@@ -13,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -63,12 +65,9 @@ func bindDeliveryPR(t *testing.T, st *repositorystore.Store, id, pr string) {
 }
 
 func keptFollowupNotices(s *Service) []string {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	var tools []string
-	for _, msg := range b.st.Later[fupSup] {
-		if msg.Tool == prFollowupTool {
+	for _, msg := range laterFor(s, fupSup) {
+		if msg.Tool == relay.PrFollowupTool {
 			tools = append(tools, msg.Text)
 		}
 	}
@@ -122,7 +121,7 @@ func TestPRFollowupTerminalNoticeRequiresPostClosureTransition(t *testing.T) {
 			if rows := followupRows(t, s); len(rows) != 0 {
 				t.Fatalf("terminal PR left %d follow-up subscriptions", len(rows))
 			}
-			if sent := f.sentTexts(fupSup); len(sent) != 0 || s.queuedFor(fupSup) != 0 {
+			if sent := f.sentTexts(fupSup); len(sent) != 0 || s.relays.QueueCount(fupSup) != 0 {
 				t.Fatalf("post-closure observation scheduled a wake: %v", sent)
 			}
 			got := keptFollowupNotices(s)
@@ -153,7 +152,7 @@ func TestPRFollowupConflictStaysQuietAndIsRecordedOncePerHead(t *testing.T) {
 	if got := keptFollowupNotices(s); len(got) != 1 || !strings.Contains(got[0], "冲突") {
 		t.Fatalf("expected one conflict notice, got %v", got)
 	}
-	if s.queuedFor(fupSup) != 0 {
+	if s.relays.QueueCount(fupSup) != 0 {
 		t.Fatal("closed-task conflict queued a supervisor wake")
 	}
 	// The same conflicting head is kept once.
@@ -221,10 +220,10 @@ func TestCreatePRFollowupsOnAcceptedTodo(t *testing.T) {
 		t.Fatal(err)
 	}
 	const mergedPR = "https://github.com/o/r/pull/76"
-	todo := Todo{
+	todo := todobook.Todo{
 		ID: fupTodo, Title: "closed work", Origin: "conv_origin", DoneAt: &doneAt,
 		PRURL: fupPR, PRs: []string{fupPR, mergedPR}, OtherPRs: []stages.TodoPRStatus{{URL: mergedPR, State: "merged"}},
-		Supervision: &Supervision{Supervisor: fupSup},
+		Supervision: &todobook.Supervision{Supervisor: fupSup},
 	}
 	s.createPRFollowups(context.Background(), todo)
 	rows := followupRows(t, s)
@@ -357,10 +356,10 @@ func TestPRFollowupHostNotConnectedOnCreation(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		s.createPRFollowups(context.Background(), Todo{
+		s.createPRFollowups(context.Background(), todobook.Todo{
 			ID: fupTodo, Title: "closed work", Origin: "conv_origin", DoneAt: &doneAt,
 			PRURL: fupPR, PRs: []string{fupPR, acmeMR},
-			Supervision: &Supervision{Supervisor: fupSup},
+			Supervision: &todobook.Supervision{Supervisor: fupSup},
 		})
 		rows := followupRows(t, s)
 		if len(rows) != 2 {
@@ -472,7 +471,7 @@ func TestPRFollowupHostNotConnectedSurvivesRestartAndRecovers(t *testing.T) {
 	if got := keptFollowupNotices(s2); len(got) != 1 || !strings.Contains(got[0], "冲突") {
 		t.Fatalf("recovery conflict notice = %v", got)
 	}
-	if td, ok := s2.todoNow(fupTodo); !ok || td.DoneAt == nil {
+	if td, ok := s2.book().Now(fupTodo); !ok || td.DoneAt == nil {
 		t.Fatalf("to-do reopened after recovery: ok=%v todo=%+v", ok, td)
 	}
 

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -89,7 +90,7 @@ func turnStateOf(s *Service, todo string) turns.TaskTurn {
 
 // A supervised agent that ends consecutive turns with only runtime placeholders while the task is open
 // is resumed at most placeholderResumeMost times, never judged for them, and then its supervisor is
-// woken once with sigInterrupted. A substantive answer afterwards is judged normally and resets the streak (#18675).
+// woken once with supervisequeue.SigInterrupted. A substantive answer afterwards is judged normally and resets the streak (#18675).
 func TestPlaceholderTurnsResumeThenWakeSupervisor(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	sends := &placeholderSends{}
@@ -114,14 +115,14 @@ func TestPlaceholderTurnsResumeThenWakeSupervisor(t *testing.T) {
 	}
 	failSupervisionIf(t, !attempt(texts[0], 1) || !attempt(texts[1], 2), "resume does not state its attempt: %q", texts)
 
-	// Budget is spent: no third resume, and the supervisor is woken once with sigInterrupted.
+	// Budget is spent: no third resume, and the supervisor is woken once with supervisequeue.SigInterrupted.
 	placeholderRound(t, s, f, todo.ID, 40, "ph-3", "No response requested.")
 	wantTurns(t, "the supervisor woken", turnCounts{messages: 1}, s, todo.ID, f)
 	if n := sends.count(); n != placeholderResumeMost {
 		t.Fatalf("%d resumes, want %d", n, placeholderResumeMost)
 	}
 	if e := turnStateOf(s, todo.ID); e.Placeholder == nil || e.Placeholder.Count != 3 || e.Placeholder.Resumes != 2 || !e.Placeholder.Exhausted ||
-		e.Signal == nil || e.Signal.Kind != sigInterrupted {
+		e.Signal == nil || e.Signal.Kind != supervisequeue.SigInterrupted {
 		t.Fatalf("exhausted streak not kept: %+v %+v %+v", e, e.Placeholder, e.Signal)
 	}
 	// Replaying the same turn end neither resumes nor wakes the supervisor again.
@@ -210,7 +211,7 @@ func TestPlaceholderPersistentSendFailureWakesSupervisor(t *testing.T) {
 	requireSupervisionEqual(t, s.settleTurn(ctx, "box", "s1", ""), settleTaken, "final failure attempt = %v, want settleTaken")
 	wantTurns(t, "the supervisor woken", turnCounts{messages: 1}, s, todo.ID, f)
 	if e := turnStateOf(s, todo.ID); e.Placeholder == nil || !e.Placeholder.Exhausted || !e.Placeholder.Unresumable ||
-		e.Placeholder.Resumes != 0 || e.Signal == nil || e.Signal.Kind != sigInterrupted {
+		e.Placeholder.Resumes != 0 || e.Signal == nil || e.Signal.Kind != supervisequeue.SigInterrupted {
 		t.Fatalf("failed resume not handed to supervisor: %+v %+v %+v", e, e.Placeholder, e.Signal)
 	}
 	done := true // closing the task takes the placeholder's turn off the ledger
@@ -284,7 +285,7 @@ func TestPlaceholderMultiAgentSiblingAndBusyTargetChecks(t *testing.T) {
 
 // A stopped placeholder target goes through the guarded resumeAllowed + resumeAndSend path (never raw send_once);
 // when resume is refused (e.g. user stop or supervision timeout), the count advances and converges immediately
-// to exhausted sigInterrupted escalation without getting stuck (#18675).
+// to exhausted supervisequeue.SigInterrupted escalation without getting stuck (#18675).
 func TestPlaceholderStoppedTargetGuardedResumeAndRefusalConvergence(t *testing.T) {
 	t.Run("resumable stopped target uses guarded resume", func(t *testing.T) {
 		ctx := context.Background()
@@ -351,7 +352,7 @@ func TestPlaceholderStoppedTargetGuardedResumeAndRefusalConvergence(t *testing.T
 			wantTurns(t, "supervisor woken on refused resume", turnCounts{messages: 1}, s, todo.ID, f)
 			e := turnStateOf(s, todo.ID)
 			if e.State != turns.Placeholder || e.Placeholder == nil || e.Placeholder.Count != 1 || e.Placeholder.Resumes != 1 ||
-				!e.Placeholder.Exhausted || !e.Placeholder.Unresumable || e.Signal == nil || e.Signal.Kind != sigInterrupted {
+				!e.Placeholder.Exhausted || !e.Placeholder.Unresumable || e.Signal == nil || e.Signal.Kind != supervisequeue.SigInterrupted {
 				t.Fatalf("refused resume did not advance count and converge to sigInterrupted: %+v %+v %+v", e, e.Placeholder, e.Signal)
 			}
 		})
@@ -359,8 +360,8 @@ func TestPlaceholderStoppedTargetGuardedResumeAndRefusalConvergence(t *testing.T
 }
 
 func TestPlaceholderTurnRecognition(t *testing.T) {
-	open := func(mut func(*Todo)) Todo {
-		td := Todo{ID: "t1", Supervision: &Supervision{DoneWhen: []string{"tests pass"},
+	open := func(mut func(*todobook.Todo)) todobook.Todo {
+		td := todobook.Todo{ID: "t1", Supervision: &todobook.Supervision{DoneWhen: []string{"tests pass"},
 			Criteria: []db.TodoCriterion{{Criterion: "tests pass", State: "pending"}}}}
 		if mut != nil {
 			mut(&td)
@@ -372,7 +373,7 @@ func TestPlaceholderTurnRecognition(t *testing.T) {
 	now := time.Now()
 	cases := []struct {
 		name  string
-		todo  Todo
+		todo  todobook.Todo
 		row   proto.Session
 		items []proto.Item
 		text  string
@@ -381,8 +382,10 @@ func TestPlaceholderTurnRecognition(t *testing.T) {
 		{"open task", open(nil), baseRow, placeholder, "No response requested.", true},
 		{"bracket placeholder", open(nil), baseRow, turnPage("p", "[no content]", true), "[no content]", true},
 		{"paren placeholder", open(nil), baseRow, turnPage("p", "(no content)", true), "(no content)", true},
-		{"in rework", open(func(td *Todo) { td.Supervision.State = todobook.ReviewRework }), baseRow, placeholder, "No response requested.", true},
-		{"agent progress", open(func(td *Todo) { td.Supervision.Progress = &TaskProgress{Kind: upReportProgress, At: now} }), baseRow, placeholder, "No response requested.", true},
+		{"in rework", open(func(td *todobook.Todo) { td.Supervision.State = todobook.ReviewRework }), baseRow, placeholder, "No response requested.", true},
+		{"agent progress", open(func(td *todobook.Todo) {
+			td.Supervision.Progress = &todobook.TaskProgress{Kind: supervisequeue.UpReportProgress, At: now}
+		}), baseRow, placeholder, "No response requested.", true},
 		{"real answer", open(nil), baseRow, turnPage("p", "Tests pass now.", true), "Tests pass now.", false},
 		{"prose mentioning placeholder", open(nil), baseRow, turnPage("p", "Fixed the bug; earlier the runtime emitted No response requested.", true), "Fixed the bug; earlier the runtime emitted No response requested.", false},
 		{"clipped long reply", open(nil), baseRow, func() []proto.Item {
@@ -397,21 +400,27 @@ func TestPlaceholderTurnRecognition(t *testing.T) {
 			return r
 		}(), placeholder, "No response requested.", false},
 		{"cutoff text", open(nil), baseRow, placeholder, "API Error: 529 overloaded", false},
-		{"unsupervised", open(func(td *Todo) { td.Supervision = nil }), baseRow, placeholder, "No response requested.", false},
-		{"closed", open(func(td *Todo) { td.DoneAt = &now }), baseRow, placeholder, "No response requested.", false},
-		{"cancelled", open(func(td *Todo) { td.DoneAt = &now; td.DoneBy = db.DoneByCancelled }), baseRow, placeholder, "No response requested.", false},
-		{"waits for review", open(func(td *Todo) { td.Supervision.State = todobook.ReviewPending }), baseRow, placeholder, "No response requested.", false},
-		{"waits for owner", open(func(td *Todo) { td.Supervision.State = todobook.ReviewNeedsUser }), baseRow, placeholder, "No response requested.", false},
-		{"user check", open(func(td *Todo) { td.Supervision.State = todobook.ReviewUserCheck }), baseRow, placeholder, "No response requested.", false},
-		{"parked", open(func(td *Todo) {
+		{"unsupervised", open(func(td *todobook.Todo) { td.Supervision = nil }), baseRow, placeholder, "No response requested.", false},
+		{"closed", open(func(td *todobook.Todo) { td.DoneAt = &now }), baseRow, placeholder, "No response requested.", false},
+		{"cancelled", open(func(td *todobook.Todo) { td.DoneAt = &now; td.DoneBy = db.DoneByCancelled }), baseRow, placeholder, "No response requested.", false},
+		{"waits for review", open(func(td *todobook.Todo) { td.Supervision.State = todobook.ReviewPending }), baseRow, placeholder, "No response requested.", false},
+		{"waits for owner", open(func(td *todobook.Todo) { td.Supervision.State = todobook.ReviewNeedsUser }), baseRow, placeholder, "No response requested.", false},
+		{"user check", open(func(td *todobook.Todo) { td.Supervision.State = todobook.ReviewUserCheck }), baseRow, placeholder, "No response requested.", false},
+		{"parked", open(func(td *todobook.Todo) {
 			td.Supervision.State = todobook.ReviewParked
-			td.Supervision.Reviews = []TaskReview{{At: now, Until: now.Add(time.Hour), Verdict: todobook.ReviewParked}}
+			td.Supervision.Reviews = []todobook.TaskReview{{At: now, Until: now.Add(time.Hour), Verdict: todobook.ReviewParked}}
 		}), baseRow, placeholder, "No response requested.", false},
-		{"phase waiting", open(func(td *Todo) { td.Phase = assistantwire.TaskPhaseWaiting }), baseRow, placeholder, "No response requested.", false},
-		{"agent reported done", open(func(td *Todo) { td.Supervision.Progress = &TaskProgress{Kind: upReportDone, At: now} }), baseRow, placeholder, "No response requested.", false},
-		{"agent is blocked", open(func(td *Todo) { td.Supervision.Progress = &TaskProgress{Kind: upReportBlocked, At: now} }), baseRow, placeholder, "No response requested.", false},
-		{"agent asked question", open(func(td *Todo) { td.Supervision.Progress = &TaskProgress{Kind: upReportQuestion, At: now} }), baseRow, placeholder, "No response requested.", false},
-		{"every criterion met", open(func(td *Todo) { td.Supervision.Criteria[0].State = "met" }), baseRow, placeholder, "No response requested.", false},
+		{"phase waiting", open(func(td *todobook.Todo) { td.Phase = assistantwire.TaskPhaseWaiting }), baseRow, placeholder, "No response requested.", false},
+		{"agent reported done", open(func(td *todobook.Todo) {
+			td.Supervision.Progress = &todobook.TaskProgress{Kind: supervisequeue.UpReportDone, At: now}
+		}), baseRow, placeholder, "No response requested.", false},
+		{"agent is blocked", open(func(td *todobook.Todo) {
+			td.Supervision.Progress = &todobook.TaskProgress{Kind: supervisequeue.UpReportBlocked, At: now}
+		}), baseRow, placeholder, "No response requested.", false},
+		{"agent asked question", open(func(td *todobook.Todo) {
+			td.Supervision.Progress = &todobook.TaskProgress{Kind: supervisequeue.UpReportQuestion, At: now}
+		}), baseRow, placeholder, "No response requested.", false},
+		{"every criterion met", open(func(td *todobook.Todo) { td.Supervision.Criteria[0].State = "met" }), baseRow, placeholder, "No response requested.", false},
 		{"side conversation", open(nil), baseRow, func() []proto.Item {
 			items := turnPage("p", "No response requested.", true)
 			items[0].From = "other-peer"

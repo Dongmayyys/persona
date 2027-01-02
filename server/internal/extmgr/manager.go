@@ -31,20 +31,26 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/collabwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/agentbrowser"
 	"github.com/nwverse/persona/server/internal/extmgr/botlink"
+	"github.com/nwverse/persona/server/internal/extmgr/cookiesync"
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/extmgr/jobrunner"
 	"github.com/nwverse/persona/server/internal/extmgr/moduleslot"
 	"github.com/nwverse/persona/server/internal/extmgr/outwardwrite"
 	"github.com/nwverse/persona/server/internal/extmgr/owneraction"
+	"github.com/nwverse/persona/server/internal/extmgr/peoplelookup"
 	"github.com/nwverse/persona/server/internal/extmgr/sourcesubs"
+	"github.com/nwverse/persona/server/internal/extmgr/syncsucc"
 	"github.com/nwverse/persona/server/internal/extmgr/xcall"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -55,6 +61,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/remoteimage"
 	"github.com/nwverse/persona/server/internal/secretkey"
+	"github.com/nwverse/persona/server/internal/skydive/controlplane"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -132,7 +139,9 @@ type Options struct {
 	HubRemote   bool
 	// Assistant asks the assistant in this process what the hub used to ask it over the bus (same methods and
 	// params: channels.receive, feishu.message, inbox.collected, kb.*…); nil: none here (tests).
-	Assistant func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error)
+	Assistant       func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error)
+	ChannelTransfer func(context.Context, func(context.Context) error) error
+	ChannelCatchUp  func(context.Context)
 	// DispatchCollabTurn is an in-process port. No extension or model may issue a permit.
 	DispatchCollabTurn func(context.Context, collabwire.TurnDispatchRequest, func(context.Context) error) (collabwire.TurnDispatchOutput, error)
 	// AssistantEvent tells the assistant an event the hub used to send it (feishu.owner).
@@ -158,10 +167,9 @@ type Options struct {
 	RecordingCapture func() any
 	// RecordingBridge returns the independent host-Ports provider for the recording UDS seams. It does not depend on
 	// a live legacy Capture; nil falls back to type-asserting RecordingCapture for older embedders.
-	RecordingBridge func() any
-	// BuiltinExecutable overrides the binary used for compiled standard extensions. Production leaves it empty and
-	// runs the current personad executable; an integration harness can point it at a separately built personad.
-	BuiltinExecutable string
+	RecordingBridge   func() any
+	BuiltinExecutable string                         // Integration tests can replace the current personad executable.
+	ExtraBuiltins     []builtinext.StandardExtension // Additional subcommands of that test executable.
 	// TranscriptionChanged invalidates the assistant's availability cache after an extension registry change, and when the
 	// recording extension starts or stops. It must not block or call back into the registry; nil means no observer.
 	TranscriptionChanged func()
@@ -238,9 +246,9 @@ type Manager struct {
 	// sdkEnvelopes: each device's Sentry SDK envelopes this minute (sdk_envelope.go).
 	sdkEnvelopes sdkEnvelopeBudget
 	// browserBackends: pluggable BrowserBackend registry for extension browser.machines / browser.run (#12866).
-	browserBackends browserRegistry
+	browserBackends agentbrowser.Registry[BrowserBackend]
 	// cookieSync: ephemeral in-memory AES-256-GCM relay for cross-machine browser cookie sync (browser_cookies_sync.go).
-	cookieSync cookieSyncVault
+	cookieSync cookiesync.Vault
 	// iphoneTurns: one iphone_do at a time per iPhone, across conversations (iphone.go, iphoneTurn).
 	iphoneTurns sync.Map
 	// iphoneFollowup: bounded follow-up status refreshes while a paired iPhone is "connecting" (iphone.go).
@@ -274,8 +282,9 @@ type Manager struct {
 	build         update.Build
 	logger        *log.Logger
 	store         Store
+	sentStore     sentstore.Cache
 	kbHealth      kbHealthCache
-	voiceModels   xcall.VoiceModelCache
+	voiceModels   xcall.PluginModelCache
 	sourceSyncNow func() time.Time // test clock for source observations
 	secret        *secretkey.Box
 
@@ -291,7 +300,8 @@ type Manager struct {
 	connectorSettingsPending atomic.Bool
 	larkCLIRefreshMu         sync.Mutex
 	larkCLIRecovery          larkCLIRecovery
-	larkDocs                 larkDocsProbe // whether lark-cli runs here, for the document reader (lark_docs.go)
+	feeds                    syncsucc.Feeds // the extension connectors that only feed one of the hub's
+	larkDocs                 larkDocsProbe  // whether lark-cli runs here, for the document reader (lark_docs.go)
 	// imessageSettingsMu serializes the Messages settings/delete transitions with applyIMessage. The documented
 	// lock order for the Messages switch machinery is:
 	//
@@ -368,6 +378,7 @@ type Manager struct {
 	// a fresh channel action, never reusable approval capabilities.
 	clarificationProofs clarificationProofBook
 	inbox               inboxSources
+	peopleLookup        *peoplelookup.Service
 	larkDefault         larkDefault
 	admin               struct {
 		extensions extensionGate
@@ -398,6 +409,10 @@ type Manager struct {
 
 	// cuaSessions is what is known of the Cua Driver session labels the computer tools call under (computer_session.go).
 	cuaSessions cuaSessionBook
+
+	// skydive is the Skydive control plane (skydive/controlplane).
+	skydiveOnce sync.Once
+	skydiveSvc  *controlplane.Service
 
 	starting atomic.Bool
 	started  chan struct{} // closed once Run started everything

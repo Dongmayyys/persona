@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import persona.core.contracts.*
 import persona.core.contracts.api.*
 import persona.core.contracts.api.ResolveOutcome
+import persona.core.data.ProjectionAdapters
 import persona.core.domain.answer.*
 import persona.core.domain.sort.canAnswerInteraction
 import persona.core.domain.engines.canRenameTab
@@ -602,6 +603,7 @@ internal class AgentsViewModel(
         val folded = if (query.isEmpty()) tap.kept ?: localPrefs.botsFolded else tap.inSearch == query
         val botsSection = if (!sectionActive) null else {
             val botRows = agentBotRows(admittedBots, basePage.settings.copy(now = now), machineNameOf)
+            if (ProjectionAdapters.enabled) ProjectionAdapters.botOrder(admittedBots, botRows)
             if (botRows.isEmpty()) null else AgentBotsSection(botRows, folded, tap.opened)
         }
         val pagedBotCoveredMachines = coveredBotMachinesForCounts(admittedBots, basePage.settings.copy(now = now), machineNameOf)
@@ -1457,7 +1459,9 @@ internal class AgentsViewModel(
         if (hubGroups.groups.value.stateFor(latest.machineId, connection.state.value) != ConnectionState.Online) {
             _notice.value = AgentText(R.string.agents_notice_answer_offline); _haptics.tryEmit(Haptic.Attention); return
         }
-        val result = AnswerBuilder.build(latest, action, draft, AnswerContext(fullPlanRead = fullPlanRead))
+        val context = AnswerContext(fullPlanRead = fullPlanRead)
+        val result = AnswerBuilder.build(latest, action, draft, context)
+        if (ProjectionAdapters.enabled && latest.kind == "question") ProjectionAdapters.answerStep(latest, action, draft, context, result)
         val resolution = result.resolution ?: return
         submitResolution(latest, resolution)
     }

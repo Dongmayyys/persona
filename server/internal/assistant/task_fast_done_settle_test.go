@@ -5,13 +5,17 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -21,7 +25,7 @@ import (
 type fastSettleFixture struct {
 	s    *Service
 	f    *fakeHub
-	todo Todo
+	todo todobook.Todo
 	sid  string
 }
 
@@ -655,8 +659,8 @@ func TestFastDoneReportRejectsStaleClearedAndSpawnedSubagentReports(t *testing.T
 			fx.startWorking(t, 1)
 
 			// Simulate a late-arriving progress write carrying an older timestamp than the current stretch.
-			fx.s.noteProgress(ctx, fx.todo.ID, TaskProgress{
-				Kind: upReportDone, Text: "old turn done", At: reportAt, Machine: "box", Session: fx.sid,
+			fx.s.noteProgress(ctx, fx.todo.ID, todobook.TaskProgress{
+				Kind: supervisequeue.UpReportDone, Text: "old turn done", At: reportAt, Machine: "box", Session: fx.sid,
 			})
 			doneRow := fx.finishRow(2, "New stretch finished")
 			fx.f.setSessions("box", doneRow)
@@ -683,9 +687,7 @@ func TestFastDoneReportRejectsStaleClearedAndSpawnedSubagentReports(t *testing.T
 
 			elapse(time.Second)
 			reopened := time.Now().UTC()
-			fx.s.todos.mu.Lock()
-			fx.s.todos.todos[fx.todo.ID].ReopenedAt = &reopened
-			fx.s.todos.mu.Unlock()
+			setReopenedAtForTest(fx.s, fx.todo.ID, reopened)
 
 			doneRow := fx.finishRow(2, "Finished")
 			fx.f.setSessions("box", doneRow)
@@ -707,7 +709,7 @@ func TestFastDoneReportRejectsStaleClearedAndSpawnedSubagentReports(t *testing.T
 			fx.reportDone(t, "Done before rework or scope change")
 
 			elapse(time.Second)
-			if _, _, err := fx.s.updateSupervision(ctx, fx.todo.ID, func(v *Supervision) bool {
+			if _, _, err := fx.s.updateSupervision(ctx, fx.todo.ID, func(v *todobook.Supervision) bool {
 				v.DoneWhen = append(v.DoneWhen, "Add regression test")
 				return true
 			}); err != nil {
@@ -762,9 +764,9 @@ func TestFastDoneReportRejectsStaleClearedAndSpawnedSubagentReports(t *testing.T
 				t.Fatalf("spawned subagent report fast-settled parent task: %d receipts", n)
 			}
 
-			// Defense in depth: even if Progress carried upReportDone from sub-1, canFastSettleDoneReport fails closed.
-			fx.s.noteProgress(ctx, fx.todo.ID, TaskProgress{
-				Kind: upReportDone, Text: "forced subagent done", At: time.Now().UTC(), Machine: "box", Session: "sub-1",
+			// Defense in depth: even if Progress carried supervisequeue.UpReportDone from sub-1, canFastSettleDoneReport fails closed.
+			fx.s.noteProgress(ctx, fx.todo.ID, todobook.TaskProgress{
+				Kind: supervisequeue.UpReportDone, Text: "forced subagent done", At: time.Now().UTC(), Machine: "box", Session: "sub-1",
 			})
 			if fx.s.canFastSettleDoneReport(ctx, "box", "sub-1", time.Now()) {
 				t.Fatal("canFastSettleDoneReport returned true for spawned subagent with active primary")

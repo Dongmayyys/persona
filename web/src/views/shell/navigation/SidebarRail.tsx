@@ -14,7 +14,8 @@ import { useShownManager } from "../../../lib/manager-choice";
 import { storedValue } from "../../../lib/compatibility";
 import { useTaskChatFallback } from "../../../lib/task-chat-origins";
 import { personaChatOrder, SIDEBAR_PRIMARY_TAB_KEY, visibleChatIds } from "../../sidebar-persona-order";
-import { activityOf } from "../../../lib/format";
+import { activityOf, backgroundWorking } from "../../../lib/format";
+import { isPureBackgroundWait } from "../../../lib/conversation-subtask-status";
 import { href, type Route } from "../../../lib/router";
 import { pickMainChat } from "../../../lib/handoff";
 import { useStore } from "../../../lib/store";
@@ -24,9 +25,9 @@ import { Icon } from "../../../ui/icons";
 import { formatChord, jumpHint, useBindings } from "../../../lib/shortcuts";
 import { takeFocusHandoff, toggleSidebarColumn } from "../../../lib/layout";
 import { DOT_CLASS, morePagesLabel, morePagesMenu, pageLabel, type NavPage, pageIconStyle, useActiveKey, useGo, useNavPages } from "../../SidebarParts";
-import { AssistantSwitcher } from "../../AssistantSwitcher";
+import { AssistantSwitcher } from "../../AssistantSwitcherLazy";
 import { NavPageIcon } from "../../extensions/NavPageIcon";
-import { arrangePageList, railPageRuns } from "../../SidebarPageList";
+import { arrangePageList, railPageRuns } from "../../SidebarPageListLazy";
 import { requestDirectWaiting } from "../../../lib/direct-waiting";
 import { needsYouAutoOpen } from "../../../lib/needs-you-auto-open";
 import { mainScopeCounts, sidebarHomes, useMainWaiting } from "../../assistant/use-main-waiting";
@@ -37,7 +38,6 @@ import { useEffectiveSidebarAgentsPlacement } from "../../../lib/sidebar-agents-
 import { NAV_SEARCH_CHATS, NAV_SIDEBAR_AGENTS_ADD, projectSidebarAgents, projectSidebarConversations, projectSidebarHeader } from "../../sidebar-placements";
 import { countUse, withUse } from "../../../lib/ui-placement-activation";
 import { SIDEBAR_CONTROL } from "../../SidebarAtoms";
-import { NavHistoryArrows } from "./NavHistoryArrows";
 export { SIDEBAR_CONTROL };
 
 /** The button that folds the sidebar to the rail and opens it again (⌘⌥B by default; the hint follows a rebinding). */
@@ -163,9 +163,13 @@ export function SidebarRail({ route, onSearch: rawOnSearch, onNewAgent: rawOnNew
   const mainScope = mainScopeCounts(secretaryDirection(unifiedTree, main?.session_id), mainWaiting, homes);
   const background = mainScope.counts;
   const pending = mainScope.total;
+  const mainWaits = Boolean(main && !background.running && isPureBackgroundWait(main));
+  const mainBgWork = Boolean(main && !mainWaits && backgroundWorking(main));
+  const mainForegroundWork = Boolean(main && st === "working" && !mainWaits && !mainBgWork && !main.background_waiting);
   const status = conversationTreeEnabled && (st === "working" || background.running)
     ? "working"
     : pending === 0 && (st === "working" || st === "needs_you" || st === "unread") ? st : undefined;
+  const railBackground = status === "working" && !mainWaits && (conversationTreeEnabled ? !mainForegroundWork : mainBgWork);
   // `color`: a page's icon color (NavPage.color, #10822), kept under the pointer as well
   const link = (k: string, to: Route, label: string, icon: React.ReactNode, dot?: React.ReactNode, title?: string, color?: UIColor, after?: () => void) => {
     const active = activeKey === k;
@@ -189,9 +193,8 @@ export function SidebarRail({ route, onSearch: rawOnSearch, onNewAgent: rawOnNew
   return (
     <aside data-sidebar-rail onPointerEnter={(e) => e.pointerType !== "touch" && !document.documentElement.classList.contains("is-spatial") && onPeek?.(true)} onPointerLeave={() => onPeek?.(false)} className="flex h-full w-full flex-col items-center bg-canvas py-2.5">
       {!hideCollapse && (
-        <div data-rail-top-controls className="flex flex-col items-center gap-0.5">
+        <div data-rail-top-controls className="flex flex-col items-center">
           <CollapseButton collapsed chord={bindings["left-sidebar"]} />
-          <NavHistoryArrows orientation="vertical" />
         </div>
       )}
       <div className="mt-1 flex flex-col items-center gap-0.5">
@@ -210,7 +213,7 @@ export function SidebarRail({ route, onSearch: rawOnSearch, onNewAgent: rawOnNew
           // one mark on the icon: the waiting dot while something waits (its count is in the name), else the state
           pending > 0 ? <span aria-hidden data-rail-waiting className={cx(RAIL_DOT, "bg-status-needs")} /> : status ? (
             <span aria-hidden data-rail-status className="absolute top-0.5 right-0.5 flex rounded-full ring-2 ring-canvas">
-              <StatusMark state={status} />
+              <StatusMark state={status} waiting={mainWaits} background={railBackground} />
             </span>
           ) : null,
           pending > 0 ? t("sidebar.main_waiting_badge_title", { count: pending }) : bindings.persona ? `${t("sidebar.main_chat")} (${formatChord(bindings.persona)})` : t("sidebar.main_chat"),

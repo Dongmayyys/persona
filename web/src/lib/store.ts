@@ -8,7 +8,7 @@ import { noteSignInRecovered } from "./sign-in-preservation";
 // App-wide state: what the hub pushes over the WebSocket (machines, sessions, interactions), plus the assistant.
 // Views read it with useStore(selector); per-session item streams go to listeners (ChatView subscribes).
 
-import { chosenManager, defaultKnown, defaultManager, fromShownManager, MANAGER_HEADER, managerHeaderFor, messageManager, noteConversation, noteItemManager, onDefaultManager, onManagerChoice, sameManager, shownManager, stampedHeaders } from "./manager-choice";
+import { chosenManager, confirmedDefaultManager, defaultKnown, defaultManager, fromShownManager, MANAGER_HEADER, managerHeaderFor, messageManager, noteConversation, noteItemManager, onDefaultManager, onManagerChoice, sameManager, shownManager, stampedHeaders } from "./manager-choice";
 import { BASE } from "./base";
 import { todoReadsChanged } from "./todo-read-changes";
 import { forgetScopedTaskMembership } from "./task-conversation-memberships";
@@ -1096,14 +1096,15 @@ function lookUpCardSessions(force = false) {
 }
 
 /** The row of a waiting card's chat, read now: what this page has of it, or has asked for, is from before (lib/bot-blocked.ts).
- *  Undefined when the hub has none, when the read failed, and when a list said something newer meanwhile. */
-export function readCardRow(mid: string, sid: string): Promise<Session | undefined> {
+ *  Null when the hub's answer has none, which it also is when the hub could not ask the computer's manager. Undefined when the read failed
+ *  or was refused, its answer is not about this chat, or a list said something newer meanwhile. */
+export function readCardRow(mid: string, sid: string): Promise<Session | null | undefined> {
   const id = cardIdentity(mid, sid);
   cardRowVersions.set(id, (cardRowVersions.get(id) ?? 0) + 1);
   return lookUpCardSession(id, mid, sid);
 }
 
-async function lookUpCardSession(id: string, mid: string, sid: string): Promise<Session | undefined> {
+async function lookUpCardSession(id: string, mid: string, sid: string): Promise<Session | null | undefined> {
   const generation = cardGeneration;
   const version = cardRowVersions.get(id) ?? 0;
   const current = () => generation === cardGeneration && version === (cardRowVersions.get(id) ?? 0);
@@ -1120,7 +1121,7 @@ async function lookUpCardSession(id: string, mid: string, sid: string): Promise<
     if (row) {
       rememberSessionRow(row);
     }
-    return row;
+    return row ?? (page?.sessions?.length === 0 ? null : undefined);
   } catch {
     if (!current()) return;
     const tries = (cardRetries.get(id)?.tries ?? 0) + 1;
@@ -2981,6 +2982,9 @@ interface TodosRead {
   /** False when active task pagination stopped early (failed later page, page cap, count mismatch, or revision drift),
    *  or when a 200 payload omitted the list array (`todos` / `tasks`). */
   complete?: boolean;
+  /** The one manager whose board `answer.board` is (the Task Workspace module's read goes to one manager): that
+   *  manager's scoped board then needs no read of its own, which a reload used to send at the same time (#53191). */
+  boardManager?: string;
 }
 
 /** The legacy merged `/todos` backbone read, unchanged for N-1 hubs and as the single strict fallback. */
@@ -3230,6 +3234,10 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
   // Workspace board projection is the exact TodoBoardProjection shape the legacy list carried.
   const keptBoard = keptDomain?.[3];
   let boardEtag = "", boardNotMod = false;
+  // the manager the board read goes to: the one api() stamps on it, else the default a live roster answer confirmed.
+  // Without one (the roster not read yet, or its read failed) defaultManager() is a placeholder while the hub serves its
+  // real default: the owner is unknown, and the scoped board is read on its own as before.
+  const boardManager = managerHeaderFor("/modules/task-workspace/board") ?? confirmedDefaultManager();
   const boardPromise: Promise<TodoBoardProjection | undefined> = moduleFeatureEnabled(state.features, TASK_WORKSPACE_MODULE_FEATURE)
     ? api<TodoBoardProjection>("/modules/task-workspace/board", {
         dedupe,
@@ -3265,6 +3273,7 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
   const read: TodosRead = {
     answer, owner, etag: tasksEtag, revision: tasksRevision, writeSeq: 0, notModified: false, boardReady,
     complete: activeComplete && !cursor && !(counts && activeTasks.length < counts.open),
+    ...(board && boardManager && { boardManager }),
   };
   pendingDomainCaches.set(read, [cacheEpoch, [
     owner,
@@ -3328,6 +3337,12 @@ async function readTodos(dedupe = false) {
     return readTodosByDomains(dedupe, kept, owner);
   }
   return readTodosLegacy(dedupe, kept, owner);
+}
+
+/** The scoped board after a read of `board`: the read's own when it is one manager's board and no other manager's is
+ *  shown, so the shown manager's board is not read again; else the one held. */
+function boardScope(manager: string | undefined, board: TodoBoardProjection, held: State["scopedTodoBoard"]): State["scopedTodoBoard"] {
+  return manager && (!held || sameManager(held.manager, manager)) ? { manager, board } : held;
 }
 
 export function applyScopedTodoBoard(scopedTodoBoard: NonNullable<State["scopedTodoBoard"]>, source: TodoBoardProjection) {
@@ -3560,7 +3575,7 @@ function applyTodos(read: TodosRead) {
     todoBoard: board,
     boardsByManager,
     todoRead: { settings_revision, settings_revisions_by_manager, todo_contract, count_revision, count_revisions_by_manager },
-    scopedTodoBoard: board && !boardsByManager ? scopedTodoBoard : undefined,
+    scopedTodoBoard: board && !boardsByManager ? boardScope(read.boardManager, board, scopedTodoBoard) : undefined,
     // A full refresh invalidates in-flight history reads but preserves the cursors and their failures.
     closedCursors: { ...answer.closed_cursors, ...state.closedCursors },
     closedLoading: false,

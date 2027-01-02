@@ -128,6 +128,9 @@ func listKeyFmt(list []proto.Session) string {
 	var b strings.Builder
 	for _, s := range list {
 		fmt.Fprintf(&b, "%s|%s|%s|%s|%s|%s|%s|%s|%d|%q|%s|%s\n", s.SessionID, s.Status, s.Title, s.PaneID, s.SpaceName, s.ParentSpaceID, s.SlotName, s.LastText, s.UpdatedAt.Unix()/10, s.Queued, s.Suggestion, s.SpawnFrom)
+		if n := s.QueuedInternal(); n > 0 {
+			fmt.Fprintf(&b, "queued-internal:%d|", n)
+		}
 		fmt.Fprintf(&b, "hierarchy:%q/%q/%q/%q/%v/%q/%q/%q/%q/%q\n", s.ParentThreadID, s.ParentSessionID, s.ParentAgentID(), s.RootSessionID, s.IsSubagent, s.RepoRoot, s.Worktree, s.Branch, s.SpaceID, s.SpaceKind)
 		if h := s.Hierarchy; h != nil && (h.CurrentCwd != "" || h.CurrentWorktree != "" || h.CurrentBranch != "") {
 			fmt.Fprintf(&b, "current-place:%q/%q/%q\n", h.CurrentCwd, h.CurrentWorktree, h.CurrentBranch)
@@ -746,5 +749,23 @@ func TestUltracodeListKeyTracksAllFields(t *testing.T) {
 			t.Fatalf("%s and %s have the same list key", name, other)
 		}
 		seen[key] = name
+	}
+}
+
+func TestListKeyRuntimeMetadataChangesArePublished(t *testing.T) {
+	row := proto.Session{SessionID: "runtime-session", SourceKind: "runtime", Cwd: "/work/project", Launcher: "runtime"}
+	before := listKey([]proto.Session{row})
+	for name, change := range map[string]func(*proto.Session){
+		"directory": func(s *proto.Session) { s.Cwd = "/work/.persona/assistant" },
+		"launcher":  func(s *proto.Session) { s.Launcher = "saved-launcher" },
+		"ownership": func(s *proto.Session) { s.StartedByPersona = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := row
+			change(&changed)
+			if listKey([]proto.Session{changed}) == before {
+				t.Fatal("runtime metadata change was suppressed")
+			}
+		})
 	}
 }

@@ -12,7 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols"
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance"
-	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
+	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistant/memoryquality"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
@@ -299,7 +299,7 @@ func (c *Component) leaderSpaceEligible(ctx context.Context, row proto.Session, 
 	if !ok || runSpace(row) != "" {
 		return false
 	}
-	space, known := c.host.ConversationRowSpace(ctx, row)
+	space, known := c.conversationRowSpace(ctx, row)
 	return leaderSpaceAllowed(row, true, space, known)
 }
 
@@ -455,10 +455,13 @@ type memoryDreamJSONModel interface {
 }
 
 func (h dreamHost) Generate(ctx context.Context, input string) (string, error) {
-	return generateMemoryDream(ctx, h.c.host.Models().PurposeModel("kb"), input)
+	return generateMemoryDream(ctx, h.c.kbModel(), input)
 }
 
 func generateMemoryDream(ctx context.Context, model memoryDreamJSONModel, input string) (string, error) {
+	if model == nil {
+		return "", errCollaboratorUnavailable
+	}
 	var result struct {
 		Body string `json:"body"`
 	}
@@ -467,10 +470,13 @@ func generateMemoryDream(ctx context.Context, model memoryDreamJSONModel, input 
 }
 
 func (h dreamHost) GenerateEvidence(ctx context.Context, input string) (preferenceEvidenceResult, error) {
-	return generatePreferenceEvidence(ctx, h.c.host.Models().PurposeModel("kb"), input)
+	return generatePreferenceEvidence(ctx, h.c.kbModel(), input)
 }
 
 func generatePreferenceEvidence(ctx context.Context, model memoryDreamJSONModel, input string) (preferenceEvidenceResult, error) {
+	if model == nil {
+		return preferenceEvidenceResult{}, errCollaboratorUnavailable
+	}
 	var result preferenceEvidenceResult
 	err := model.JSONMax(ctx, prompts.RenderMemoryDreamEvidence(), input, 1800, &result)
 	return result, err
@@ -697,7 +703,7 @@ func (c *Component) writeMemoryDreamStatus(w http.ResponseWriter, r *http.Reques
 	references := c.filterMemoryDreamSources(ctx, &status, b.manager)
 	// A deletion can commit while visibility is being checked. Serialize the final
 	// tombstone check and response with deletion without holding the lock over node reads.
-	release := c.host.HoldDeletes()
+	release := c.holdDeletes()
 	defer release()
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -716,7 +722,7 @@ func (c *Component) filterMemoryDreamSources(ctx context.Context, status *assist
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	visibility := sync.OnceValues(func() (*assistantwire.InboxVisibilityConfig, error) {
-		inbox, err := c.host.InboxConfig(ctx, false)
+		inbox, err := c.inboxConfig(ctx, false)
 		return inbox.Visibility, err
 	})
 	devices := sync.OnceValue(func() []assistantwire.Device { return c.host.DeviceList(ctx) })
@@ -730,18 +736,18 @@ func (c *Component) filterMemoryDreamSources(ctx context.Context, status *assist
 			return false
 		}
 		available, shadowed := c.host.ConversationAvailable(ctx, machine, id)
-		if available != nil || shadowed || c.host.JustMeNow(machine, id) {
+		if available != nil || shadowed || c.justMeNow(machine, id) {
 			return false
 		}
 		row, assistant, ok := c.host.HistorySession(ctx, machine, id)
 		if !ok || !assistant || row.IsDeleted() || runSpace(row) != "" {
 			return false
 		}
-		space, known := c.host.ConversationRowSpace(ctx, row)
+		space, known := c.conversationRowSpace(ctx, row)
 		if !known || space != "" {
 			return false
 		}
-		noted, err := c.host.ReadNotedSpaces(ctx, []string{id})
+		noted, err := c.readNotedSpaces(ctx, []string{id})
 		if err != nil || noted[id] != "" {
 			return false
 		}
@@ -757,14 +763,14 @@ func (c *Component) filterMemoryDreamSources(ctx context.Context, status *assist
 // withholds anchors into retired segments that the user cleared from the visible history.
 func (c *Component) visibleMemoryDreamMessage(ctx context.Context) func(string, string, string) bool {
 	index := sync.OnceValues(func() (map[[2]string]*db.LogicalConversation, error) {
-		return c.host.LogicalIndex()
+		return c.logicalIndex()
 	})
 	return func(machine, session, item string) bool {
 		rows, err := index()
 		if err != nil || ctx.Err() != nil {
 			return false
 		}
-		logical, err := c.host.PhysicalLogicalIndex(rows, machine, session)
+		logical, err := c.physicalLogicalIndex(rows, machine, session)
 		if err != nil {
 			return false
 		}

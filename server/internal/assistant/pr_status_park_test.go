@@ -51,7 +51,7 @@ func TestMaintenanceCompactionKeepsExternalPRPark(t *testing.T) {
 	nodeListed(s, f, row)
 	sweeps(t, s, task.ID, 1)
 	stillTurns(t, "maintenance compaction", turnCounts{}, s, task.ID, f)
-	if got := todoNow(s, task.ID); got.Supervision.Parking() == nil || got.WaitState == nil || slices.Contains(pendingKinds(s, task.ID), sigIdle) || pendingReviewSignal(s, task.ID) {
+	if got := todoNow(s, task.ID); got.Supervision.Parking() == nil || got.WaitState == nil || slices.Contains(pendingKinds(s, task.ID), supervisequeue.SigIdle) || pendingReviewSignal(s, task.ID) {
 		t.Fatal("compaction completion changed the park or queued a task signal")
 	}
 	s.deploy.forge = &statusForge{status: stages.TodoPRStatus{State: "merged"}}
@@ -303,11 +303,11 @@ func TestAutomaticExactMergeWakeWithOtherDeliveryOutstanding(t *testing.T) {
 		},
 	}}})
 	at := time.Now().UTC()
-	_, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+	_, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewParked
-		v.Reviews = append(v.Reviews, TaskReview{At: at, Until: at.Add(time.Hour), Verdict: todobook.ReviewParked,
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: at, Until: at.Add(time.Hour), Verdict: todobook.ReviewParked,
 			WaitingOn: todobook.ParkExternalEvent, Reason: "Waiting for the published pull request to merge",
-			Automatic: &automaticPark{}, Evidence: &ParkEvidence{Kind: todobook.ParkExternalEvent, URL: source}})
+			Automatic: &todobook.AutomaticPark{}, Evidence: &todobook.ParkEvidence{Kind: todobook.ParkExternalEvent, URL: source}})
 		return true
 	})
 	mustDo(t, err)

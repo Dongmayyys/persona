@@ -9,7 +9,8 @@ import (
 
 // Every place in the server that seals, or makes a key box, counted per file (package secretkey itself aside). A new
 // one fails here: if it seals with the manager's secret.key, put where it keeps what it seals into db.sealedTables or
-// db.sealedSettings (the key rotation re-seals only those, then deletes the old key), and then the count. Values that
+// db.sealedSettings (the key rotation re-seals only those, then deletes the old key), and then the count. What the
+// hub's secret.key seals goes into db.hubSealedColumns instead (a backup without that key looks there). Values that
 // never reach the database count too (the mail OAuth state in a URL).
 func TestPlacesThatSealAreKnown(t *testing.T) {
 	t.Parallel()
@@ -40,8 +41,6 @@ func TestPlacesThatSealAreKnown(t *testing.T) {
 		"internal/extmgr/extension_market_routes.go":                 1, // plugin_markets.token_sealed
 		"internal/extension/registry_settings.go":                    1, // plugin_secrets
 		"internal/extmgr/mailhost/store.go":                          2, // rewrap mail_accounts and mail.microsoft_client for the process pipe and back
-		"extensions/mail/store.go":                                   1, // transport box for accounts, Microsoft settings and sign-in state
-		"extensions/mail/program/box.go":                             1, // AES-GCM with only the derived Mail key
 		"internal/devices/sharing.go":                                2, // its box and sealShareToken: agent_shares.token_sealed
 		// other keys
 		"internal/assistant/knowledge/kb_owner.go": 1, // handles.key's cipher for the owner record
@@ -63,7 +62,8 @@ func TestPlacesThatSealAreKnown(t *testing.T) {
 		"internal/proto/secretstore.go":                        1, // HPKE to the provider node's one-time key: write values, never stored by Persona
 		"internal/relay/relay.go":                              1, // the push relay's grants
 		"internal/modules/screen-share/screenlink/udp_wire.go": 1, // a live screen's UDP packets: keys from the direct route's TLS exporter, never stored
-		"internal/extmgr/browser_cookies_sync.go":              1, // ephemeral per-hub random AES-256-GCM relay key for cross-machine cookie sync, never stored
+		"internal/extmgr/cookiesync/cookiesync.go":             1, // ephemeral per-hub random AES-256-GCM relay key for cross-machine cookie sync, never stored
+		"internal/kb/spi_hooks.go":                             1, // opt-in BlobCodec SPI forwarding seam (disabled/nil by default; never uses secret.key or Postgres)
 	}
 	lineComment := regexp.MustCompile(`(?m)^\s*//.*$`) // comments may name them freely
 	seal := regexp.MustCompile(`\.Seal\(|[sS]ealKey\(|\.encrypt\(|SealWith(AAD)?\(|secretkey\.New`)
@@ -90,7 +90,7 @@ func TestPlacesThatSealAreKnown(t *testing.T) {
 	for f, n := range got {
 		if want[f] != n {
 			t.Errorf("%s seals in %d places, %d known: if with the manager's secret.key, add where it keeps them to "+
-				"db.sealedTables or db.sealedSettings; then the count here", f, n, want[f])
+				"db.sealedTables or db.sealedSettings (with the hub's: db.hubSealedColumns); then the count here", f, n, want[f])
 		}
 	}
 	for f := range want {

@@ -583,6 +583,7 @@ func SilentTurnKind(kind string) bool { return kind == TurnErrorNoOutput || kind
 const (
 	TurnErrorNotLoggedIn              = "not_logged_in"              // Claude Code on that machine is not signed in
 	TurnErrorAuthFailed               = "auth_failed"                // the key or token was refused or has expired
+	TurnErrorAccountRestricted        = "account_restricted"         // the provider explicitly suspended or disabled the account
 	TurnErrorModelRoute               = "model_route"                // the model name is not one the service or gateway knows
 	TurnErrorRateLimited              = "rate_limited"               // too many requests, or a usage limit
 	TurnErrorModelFallbackUnavailable = "model_fallback_unavailable" // a refusal selected a model the service cannot use
@@ -932,12 +933,15 @@ func (s *Session) SetUpdatesPaused(paused bool, count int) {
 	s.SessionPending = &pending
 }
 
+// QueuedModelError holds the reason a queued model change was dropped on the wire.
+type QueuedModelError string
+
 // QueuedModel is an in-place model change waiting for the Agent to rest. Error marks a dropped change.
 type QueuedModel struct {
-	Model  string    `json:"model"`
-	Effort string    `json:"effort,omitempty"`
-	At     time.Time `json:"at"`
-	Error  string    `json:"error,omitempty"`
+	Model  string           `json:"model"`
+	Effort string           `json:"effort,omitempty"`
+	At     time.Time        `json:"at"`
+	Error  QueuedModelError `json:"error,omitempty"`
 }
 
 // PendingSwitch records the launcher the Agent moves to, the model and effort to run it with ("":

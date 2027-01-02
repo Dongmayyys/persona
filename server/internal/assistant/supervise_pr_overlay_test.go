@@ -7,6 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
@@ -15,11 +22,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
-	"slices"
-	"strings"
-	"sync"
-	"testing"
-	"time"
 )
 
 func TestRemovingFalsePRDropsQueuedConflict(t *testing.T) {
@@ -41,7 +43,7 @@ func TestRemovingFalsePRDropsQueuedConflict(t *testing.T) {
 			if _, holds := s.digestEntry(ctx, signal, ""); holds {
 				t.Fatal("a confirmed issue still produced an actionable PR conflict")
 			}
-			if s.deliverDigest(ctx, s.settings(ctx), "conv1", []superviseSignal{signal}, "", time.Now(), time.Time{}) ||
+			if s.deliverDigest(ctx, s.settings(ctx), "conv1", []supervisequeue.Signal{signal}, "", time.Now(), time.Time{}) ||
 				len(f.notices()) != 0 {
 				t.Fatal("a conflict for the removed issue reached the supervisor")
 			}
@@ -51,38 +53,6 @@ func TestRemovingFalsePRDropsQueuedConflict(t *testing.T) {
 
 // updateOwnerWork writes only the private owner-work evidence. It must not hold todos.writing while waiting for the
 // ledger: independent to-do writes should remain available while owner-work evidence waits.
-func TestUpdateOwnerWorkWaitsForTheLedgerWithoutTheTodoWriter(t *testing.T) {
-	s, _, todo, _ := ownerInstructionTask(t)
-	s.supervise.writeMu.Lock()
-	unlock := sync.OnceFunc(s.supervise.writeMu.Unlock)
-	defer unlock()
-	done := make(chan error, 1)
-	go func() {
-		done <- s.updateOwnerWork(context.Background(), todo.ID, func(v *Supervision) bool { return false })
-	}()
-	waitFor(t, "owner work at the ledger lock", func() bool {
-		for _, stack := range goroutineStacks() {
-			if strings.Contains(stack, "[sync.Mutex.Lock]") && strings.Contains(stack, "(*Service).updateOwnerWork") {
-				return true
-			}
-		}
-		return false
-	})
-	if !s.todos.writing.TryLock() {
-		t.Fatal("updateOwnerWork holds todos.writing while waiting for supervise.writeMu")
-	}
-	s.todos.writing.Unlock()
-	unlock()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("updateOwnerWork did not finish after releasing the ledger lock")
-	}
-}
-
 // The background breaker's fallback note is a fact of the supervision message, so it is in the digest's language
 // like the rest of the entry (#13058): each kind's note per language is pinned by a golden, and digestEntry puts the
 // note for the owner's locale above the entry.
@@ -92,11 +62,11 @@ func TestBackgroundBreakerNoteFollowsTheDigestLanguage(t *testing.T) {
 	stopped := nextSignal(1)
 	for _, kind := range []struct {
 		name    string
-		breaker breakerFallback
+		breaker supervisequeue.BreakerFallback
 		facts   []string
 	}{
-		{"auth", breakerFallback{Kind: prompts.BreakerAuth, Tool: "task_review"}, []string{"assistant_denied: task_review"}},
-		{"all_stopped", breakerFallback{Kind: prompts.BreakerAllStopped, Rounds: 2, Reason: "repeated_noop"}, []string{"all_stopped", " 2 ", "repeated_noop"}},
+		{"auth", supervisequeue.BreakerFallback{Kind: prompts.BreakerAuth, Tool: "task_review"}, []string{"assistant_denied: task_review"}},
+		{"all_stopped", supervisequeue.BreakerFallback{Kind: prompts.BreakerAllStopped, Rounds: 2, Reason: "repeated_noop"}, []string{"all_stopped", " 2 ", "repeated_noop"}},
 	} {
 		for _, tc := range []struct{ locale, want string }{
 			{"en", "The background supervisor"},
@@ -245,15 +215,15 @@ func TestSupervisePendingReviewNudgeTodosV2(t *testing.T) {
 		t.Fatalf("todos_v2 <2h: next_change_at=%v, want %v", v1h.NextChangeAt, since.Add(pendingReviewEscalateAfter).UTC())
 	}
 	s.superviseWatch(ctx, since.Add(pendingReviewNudgeAfter-time.Minute))
-	if slices.Contains(pendingKinds(s, todo.ID), sigReviewNudge) {
-		t.Fatalf("todos_v2 <2h emitted %s early: %v", sigReviewNudge, pendingKinds(s, todo.ID))
+	if slices.Contains(pendingKinds(s, todo.ID), supervisequeue.SigReviewNudge) {
+		t.Fatalf("todos_v2 <2h emitted %s early: %v", supervisequeue.SigReviewNudge, pendingKinds(s, todo.ID))
 	}
 
 	// 2h..24h: emits one lightweight supervisor nudge (deduplicated per round) while staying in working.
 	beforeNotices := len(f.notices())
 	s.superviseWatch(ctx, since.Add(pendingReviewNudgeAfter+time.Minute))
-	if !slices.Contains(pendingKinds(s, todo.ID), sigReviewNudge) {
-		t.Fatalf("todos_v2 >2h did not queue %s: %v", sigReviewNudge, pendingKinds(s, todo.ID))
+	if !slices.Contains(pendingKinds(s, todo.ID), supervisequeue.SigReviewNudge) {
+		t.Fatalf("todos_v2 >2h did not queue %s: %v", supervisequeue.SigReviewNudge, pendingKinds(s, todo.ID))
 	}
 	setSuperviseTimings(s, shortSuperviseTimings)
 	releaseDigest(s)
@@ -267,8 +237,8 @@ func TestSupervisePendingReviewNudgeTodosV2(t *testing.T) {
 	holdDigest(s)
 	s.superviseWatch(ctx, since.Add(4*time.Hour))
 	s.superviseWatch(ctx, since.Add(12*time.Hour))
-	if slices.Contains(pendingKinds(s, todo.ID), sigReviewNudge) {
-		t.Fatalf("duplicate %s queued in same round: %v", sigReviewNudge, pendingKinds(s, todo.ID))
+	if slices.Contains(pendingKinds(s, todo.ID), supervisequeue.SigReviewNudge) {
+		t.Fatalf("duplicate %s queued in same round: %v", supervisequeue.SigReviewNudge, pendingKinds(s, todo.ID))
 	}
 
 	// > 24h: forced escalation into needs_you, and no further review_nudge.
@@ -277,8 +247,8 @@ func TestSupervisePendingReviewNudgeTodosV2(t *testing.T) {
 		t.Fatalf("todos_v2 >24h: view=%+v counts=%+v, want needs_you", v25h, c25h)
 	}
 	s.superviseWatch(ctx, since.Add(25*time.Hour))
-	if slices.Contains(pendingKinds(s, todo.ID), sigReviewNudge) {
-		t.Fatalf("todos_v2 >24h should not queue %s after escalation: %v", sigReviewNudge, pendingKinds(s, todo.ID))
+	if slices.Contains(pendingKinds(s, todo.ID), supervisequeue.SigReviewNudge) {
+		t.Fatalf("todos_v2 >24h should not queue %s after escalation: %v", supervisequeue.SigReviewNudge, pendingKinds(s, todo.ID))
 	}
 
 }
@@ -294,7 +264,7 @@ func (r *recordingInboxReminders) remindersEnabled(context.Context) bool {
 	return r.enabled
 }
 
-func (r *recordingInboxReminders) taskReceivesReminder(task Todo, in *prompts.SuperviseInbox) bool {
+func (r *recordingInboxReminders) taskReceivesReminder(task todobook.Todo, in *prompts.SuperviseInbox) bool {
 	r.queries = append(r.queries, task.ID+"/"+in.Item)
 	return true
 }
@@ -310,10 +280,10 @@ func TestQueuedSupervisionReadsInboxReminders(t *testing.T) {
 		enabled, pending bool
 		notices          int
 	}{
-		{"pending", sigInbox, true, true, 1},
-		{"handled before delivery", sigInbox, true, false, 0},
-		{"disabled before delivery", sigInbox, false, true, 0},
-		{"ordinary event", sigStarted, true, true, 1},
+		{"pending", supervisequeue.SigInbox, true, true, 1},
+		{"handled before delivery", supervisequeue.SigInbox, true, false, 0},
+		{"disabled before delivery", supervisequeue.SigInbox, false, true, 0},
+		{"ordinary event", supervisequeue.SigStarted, true, true, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, hub := newQuietService(t)
@@ -321,19 +291,19 @@ func TestQueuedSupervisionReadsInboxReminders(t *testing.T) {
 			task := supervisedTodo(t, s, "Queued reminder")
 			reader := &recordingInboxReminders{enabled: true, pending: true}
 			s.supervise.inboxReminders = reader
-			g := superviseSignal{Todo: task.ID, Kind: tc.kind, Key: "event-1", To: "conv1"}
-			if tc.kind == sigInbox {
+			g := supervisequeue.Signal{Todo: task.ID, Kind: tc.kind, Key: "event-1", To: "conv1"}
+			if tc.kind == supervisequeue.SigInbox {
 				g.Inbox = &prompts.SuperviseInbox{Item: "item-1", ToAgent: "unhandled", Count: 1}
 			}
 			hub.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking})
 			s.queueSignal(g)
 			s.sendDigest(t.Context())
-			if tc.kind == sigInbox {
+			if tc.kind == supervisequeue.SigInbox {
 				waiting := pendingFor(s, task.ID)
-				if len(waiting) != 1 || waiting[0].id() != g.id() || s.queuedFor("conv1") != 0 {
+				if len(waiting) != 1 || waiting[0].ID() != g.ID() || s.relays.QueueCount("conv1") != 0 {
 					t.Fatal("unhandled event did not wait for revalidation")
 				}
-			} else if s.queuedFor("conv1") != 1 || len(reader.queries) != 0 {
+			} else if s.relays.QueueCount("conv1") != 1 || len(reader.queries) != 0 {
 				t.Fatal("ordinary event should queue without consulting the Inbox")
 			}
 
@@ -342,14 +312,14 @@ func TestQueuedSupervisionReadsInboxReminders(t *testing.T) {
 			drainQueuedDigest(t, s, hub)
 			s.sendDigest(t.Context())
 			got := hub.notices()
-			if pending := pendingFor(s, task.ID); len(pending) != 0 || len(got) != tc.notices || s.queuedFor("conv1") != 0 {
-				t.Fatalf("notices=%q pending=%v queue=%d", got, pending, s.queuedFor("conv1"))
+			if pending := pendingFor(s, task.ID); len(pending) != 0 || len(got) != tc.notices || s.relays.QueueCount("conv1") != 0 {
+				t.Fatalf("notices=%q pending=%v queue=%d", got, pending, s.relays.QueueCount("conv1"))
 			}
 			if len(got) == 1 && !strings.Contains(got[0], "signal="+tc.kind) {
 				t.Fatalf("missing %s signal in %q", tc.kind, got[0])
 			}
 			var want []string
-			if tc.kind == sigInbox {
+			if tc.kind == supervisequeue.SigInbox {
 				want = append(want, "enabled")
 				if tc.enabled {
 					want = append(want, task.ID+"/item-1", g.Key)
@@ -373,12 +343,12 @@ func TestQueuedSupervisionReadsInboxReminders(t *testing.T) {
 // parkedStuckTask builds an aged, already-worked parked to-do whose triage places it in the PR/other bucket the park
 // rule uses. The 48 h-old last activity is well past leaderTaskStuckAfter's two-hour floor, so without the window
 // exemption every case below is stuck.
-func parkedStuckTask(now, until time.Time) Todo {
-	return Todo{
-		Agents: []TodoAgent{{SessionID: "worked"}},
-		Supervision: &Supervision{
+func parkedStuckTask(now, until time.Time) todobook.Todo {
+	return todobook.Todo{
+		Agents: []todobook.TodoAgent{{SessionID: "worked"}},
+		Supervision: &todobook.Supervision{
 			State: todobook.ReviewParked,
-			Reviews: []TaskReview{{
+			Reviews: []todobook.TaskReview{{
 				At:      now.Add(-48 * time.Hour),
 				Verdict: todobook.ReviewParked,
 				Until:   until,
@@ -422,7 +392,7 @@ func TestTaskStuckSkipsParkedInsideWaitWindow(t *testing.T) {
 }
 
 // TestLeaderReportsParkedInsideWindowIsNotStuck drives the real leader report sync: a worked to-do parked until after
-// the report time produces neither a stuck leader report nor a told.Stuck mark (which is what raises sigLeaderStuck).
+// the report time produces neither a stuck leader report nor a told.Stuck mark (which is what raises supervisequeue.SigLeaderStuck).
 // Once its Until is in the past the same aged task may be told as stuck again, pinning the backstop end of the rule.
 func TestLeaderReportsParkedInsideWindowIsNotStuck(t *testing.T) {
 	ctx := context.Background()
@@ -443,7 +413,7 @@ func TestLeaderReportsParkedInsideWindowIsNotStuck(t *testing.T) {
 	stuck, _ := e.s.directions().Reported(t.Context())
 	_, told := stuck[id]
 	if told {
-		t.Fatal("an in-window parked to-do recorded a stuck tell, which also raises sigLeaderStuck")
+		t.Fatal("an in-window parked to-do recorded a stuck tell, which also raises supervisequeue.SigLeaderStuck")
 	}
 }
 
@@ -462,10 +432,10 @@ func nativeLoopTestPage(t *testing.T, i int, fire, end time.Time, reply string) 
 // Only a supervised task's loop round can be a no-change one: an unsupervised one's gets its receipt.
 func TestNativeLoopNoopNeedsSupervision(t *testing.T) {
 	fire := nativeLoopTestPage(t, 0, time.Now(), time.Now(), "noop")[0]
-	if got := nativeLoopNoopEvidence(Todo{}, fire, "noop"); got != "" {
+	if got := nativeLoopNoopEvidence(todobook.Todo{}, fire, "noop"); got != "" {
 		t.Fatalf("an unsupervised round was taken for a no-change one: %q", got)
 	}
-	if nativeLoopNoopEvidence(Todo{Supervision: &Supervision{}}, fire, "noop") == "" {
+	if nativeLoopNoopEvidence(todobook.Todo{Supervision: &todobook.Supervision{}}, fire, "noop") == "" {
 		t.Fatal("a supervised no-change round was not recognised")
 	}
 }
@@ -475,9 +445,9 @@ func TestNativeLoopNoopKeepsParkingAndDeadline(t *testing.T) {
 	ctx := t.Context()
 	at := time.Now().UTC().Add(-time.Minute)
 	until := at.Add(2 * time.Hour)
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewParked
-		v.Reviews = append(v.Reviews, TaskReview{At: at, Until: until, Verdict: todobook.ReviewParked, Parks: maxReparks + 1})
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: at, Until: until, Verdict: todobook.ReviewParked, Parks: maxReparks + 1})
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -493,7 +463,7 @@ func TestNativeLoopNoopKeepsParkingAndDeadline(t *testing.T) {
 		if park == nil || !park.ParkEndedAt.IsZero() || park.Parks != maxReparks+1 || !park.Until.Equal(until) {
 			t.Fatalf("native wake changed the park: %+v", current.Supervision)
 		}
-		if g, ok := parkedDueSignal(current, until); !ok || g.Kind != sigParkedDue {
+		if g, ok := parkedDueSignal(current, until); !ok || g.Kind != supervisequeue.SigParkedDue {
 			t.Fatalf("original deadline is no longer actionable: %+v", g)
 		}
 	}
@@ -601,7 +571,7 @@ func TestAcceptedReviewDeferredScope(t *testing.T) {
 			fields := map[string]any{
 				"verdict":        "accepted",
 				"reason":         "存量这次没动，要处理再单独批",
-				"checks":         []ReviewCheck{{Criterion: criterion, Met: true, Evidence: "New work completed successfully with the deployed fix."}},
+				"checks":         []todobook.ReviewCheck{{Criterion: criterion, Met: true, Evidence: "New work completed successfully with the deployed fix."}},
 				"deferred_scope": deferred,
 			}
 			switch route {
@@ -681,11 +651,11 @@ func resetTurnLedgerForIdleReplayTest(s *Service) {
 	s.tasks.turns = reloadTestTurnsLedger(s)
 }
 
-func idlePendingForReplayTest(s *Service, g superviseSignal) bool {
+func idlePendingForReplayTest(s *Service, g supervisequeue.Signal) bool {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	cur, ok := b.pending[g.id()]
+	cur, ok := b.pending[g.ID()]
 	return ok && cur.Key == g.Key
 }
 
@@ -699,14 +669,14 @@ func TestWorkingRetractsLedgerIdleAcrossRestart(t *testing.T) {
 	s, _, todo := newSupervisedServiceOn(t, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	ctx := context.Background()
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewPending
 		return true
 	}); err != nil {
 		t.Fatal(err)
 	}
 	agent := proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusIdle, UpdatedAt: time.Now().UTC()}
-	old := superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "ledger-old-stop", Machine: "box", Detail: "old ledger idle", At: time.Now()}
+	old := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "ledger-old-stop", Machine: "box", Detail: "old ledger idle", At: time.Now()}
 	markLeaderTurnSignalled(t, s, old)
 	if idlePendingForReplayTest(s, old) {
 		t.Fatal("the ledger-only fixture was gathered before the restart")
@@ -719,11 +689,11 @@ func TestWorkingRetractsLedgerIdleAcrossRestart(t *testing.T) {
 	if idlePendingForReplayTest(s, old) {
 		t.Error("the previous stretch's ledger-only idle replayed after work resumed and the manager restarted")
 	}
-	if got := storedSupervisePending(t, s)[old.id()]; got.Key == old.Key {
+	if got := storedSupervisePending(t, s)[old.ID()]; got.Key == old.Key {
 		t.Errorf("the replayed old idle became durable again: %+v", got)
 	}
 
-	newer := superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "ledger-new-stop", Machine: "box", Detail: "new ledger idle", At: time.Now()}
+	newer := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "ledger-new-stop", Machine: "box", Detail: "new ledger idle", At: time.Now()}
 	markLeaderTurnSignalled(t, s, newer)
 	simulateSupervisionRestart(t, s)
 	resetTurnLedgerForIdleReplayTest(s)
@@ -753,7 +723,7 @@ func TestWorkingRetractsLegacyQueuedIdleAcrossRestart(t *testing.T) {
 			st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 			s, _, todo := newSupervisedServiceOn(t, st)
 			ctx := context.Background()
-			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 				v.State = todobook.ReviewPending
 				return true
 			}); err != nil {
@@ -763,18 +733,18 @@ func TestWorkingRetractsLegacyQueuedIdleAcrossRestart(t *testing.T) {
 			if tc.mixed {
 				text += "\n2. 任务「Other」（todo_other）：Agent 停下了，但没做完" // i18n-ignore: legacy rendered prompt fixture
 			}
-			if got := s.queueRelay("conv1", relayMsg{From: superviseTool, Tool: superviseTool, Text: text, At: time.Now()}); got != 1 {
+			if got := s.queueRelay("conv1", relay.Message{From: relay.SuperviseTool, Tool: relay.SuperviseTool, Text: text, At: time.Now()}); got != 1 {
 				t.Fatal("the legacy supervision message was not admitted to the durable queue")
 			}
 			if tc.startControl {
-				startText := "1. 任务「Legacy」（" + todo.ID + "）：Agent 停下了，hub 没判断出来是不是做完了（" + startUnknownDetail + "）" // i18n-ignore: legacy rendered prompt fixture
-				if got := s.queueRelay("conv1", relayMsg{From: superviseTool, Tool: superviseTool, Text: startText, At: time.Now()}); got != 2 {
+				startText := "1. 任务「Legacy」（" + todo.ID + "）：Agent 停下了，hub 没判断出来是不是做完了（" + relay.StartUnknownDetail + "）" // i18n-ignore: legacy rendered prompt fixture
+				if got := s.queueRelay("conv1", relay.Message{From: relay.SuperviseTool, Tool: relay.SuperviseTool, Text: startText, At: time.Now()}); got != 2 {
 					t.Fatal("the legacy provisional-start control was not admitted")
 				}
 			}
 			s.supervisedWorking(ctx, todoNow(s, todo.ID))
 			simulateSupervisionRestart(t, s)
-			if got := s.queuedFor("conv1"); got != tc.wantQueue {
+			if got := s.relays.QueueCount("conv1"); got != tc.wantQueue {
 				t.Fatalf("legacy queue length after resume and restart = %d, want %d", got, tc.wantQueue)
 			}
 			if tc.startControl {

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,9 @@ import (
 // CapabilityTenure reads the saved owner and generation of capability. A missing row is the
 // built-in's first tenure.
 func (d *DB) CapabilityTenure(ctx context.Context, capability string) (capabilitywire.Tenure, error) {
+	if d == nil || d.pool == nil {
+		return capabilitywire.Tenure{}, ErrNilExecutor
+	}
 	var held capabilitywire.Tenure
 	err := d.pool.QueryRow(ctx, `SELECT owner, generation, CASE WHEN owner = $2 THEN extension_id ELSE '' END
 		FROM capability_owners WHERE capability = $1`,
@@ -65,6 +69,9 @@ func (d *DB) SettingWithTenure(ctx context.Context, key, capability string, out 
 // until the transaction ends, so an owner change waits for writes under way, and writes that
 // begin after the change are refused. The row is locked before any other table.
 func (d *DB) AsCapabilityOwner(ctx context.Context, capability string, held capabilitywire.Tenure, write func(pgx.Tx) error) error {
+	if d == nil || d.pool == nil {
+		return ErrNilExecutor
+	}
 	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
 		if err := holdCapabilityTx(ctx, tx, &capabilitywire.Hold{Capability: capability, Tenure: held}); err != nil {
 			return err
@@ -118,6 +125,9 @@ func (d *DB) PutSettingsAsOwner(ctx context.Context, hold capabilitywire.Hold, v
 // generation and refuses with capabilitywire.ErrNotOwner when it no longer matches; the generation
 // grows by one at every change of owner.
 func (d *DB) ChangeCapabilityOwner(ctx context.Context, capability string, held capabilitywire.Tenure, to capabilitywire.Owner, extension capabilitywire.SuccessorID, write func(pgx.Tx) error) (capabilitywire.Tenure, error) {
+	if d == nil || d.pool == nil {
+		return capabilitywire.Tenure{}, ErrNilExecutor
+	}
 	next := capabilitywire.Tenure{Owner: to, Generation: held.Generation + 1, Extension: extension}
 	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `INSERT INTO capability_owners (capability, owner, generation) VALUES ($1, $2, $3)
@@ -140,6 +150,36 @@ func (d *DB) ChangeCapabilityOwner(ctx context.Context, capability string, held 
 		return capabilitywire.Tenure{}, err
 	}
 	return next, nil
+}
+
+// ErrSwitchOnProbation refuses a change of owner while this process's settings are not in the database.
+var ErrSwitchOnProbation = errors.New("capability owner: the manager is on probation")
+
+// ChangeCapabilityOwnerWithSettings is ChangeCapabilityOwner for a capability whose built-in side keeps its state in the
+// settings keys. In the owner's transaction, when nobody can save them any more, change is given those that exist as they
+// are, and answers what to save with the new owner or refuses with its error.
+func (d *DB) ChangeCapabilityOwnerWithSettings(ctx context.Context, capability string, held capabilitywire.Tenure, to capabilitywire.Owner, extension capabilitywire.SuccessorID, keys []string,
+	change func(now map[string]json.RawMessage) (map[string]any, error)) (capabilitywire.Tenure, error) {
+	if d.ProbationOverlayEnabled() {
+		return capabilitywire.Tenure{}, ErrSwitchOnProbation
+	}
+	return d.ChangeCapabilityOwner(ctx, capability, held, to, extension, func(tx pgx.Tx) error {
+		now := map[string]json.RawMessage{}
+		rows, err := tx.Query(ctx, `SELECT key, `+settingmap.Value(d.settingsTable())+` FROM `+d.settingsTable()+` WHERE key = ANY($1)`, keys)
+		if err != nil {
+			return err
+		}
+		var key string
+		var raw []byte
+		if _, err := pgx.ForEachRow(rows, []any{&key, &raw}, func() error { now[key] = bytes.Clone(raw); return nil }); err != nil {
+			return err
+		}
+		values, err := change(now)
+		if err != nil || len(values) == 0 {
+			return err
+		}
+		return d.PutSettingsTx(ctx, tx, values)
+	})
 }
 
 // ExtensionCapabilityOwners returns every capability currently owned by an extension, with the

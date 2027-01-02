@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaAppCore
 import PersonaWire
 import Testing
 @testable import Persona
@@ -167,6 +168,31 @@ struct NavigationCountsTests {
         #expect(model.agentsWaiting == nil)
     }
 
+    /// U8-UNKNOWN-NOT-ZERO: an absent optional `inbox_unread` leaves the ready Agents and To-dos counts available,
+    /// while per-ID availability reports the optional ID unknown (never 0) and the app icon total stays hidden.
+    @Test func absentOptionalInboxUnreadKeepsReadyCountsAvailable() async throws {
+        let model = try await app([try paired("home")])
+        try await roster(["assistant"], group: "", model: model)
+        try push(Self.frame("assistant", agents: 2, todos: 5, persona: 1), group: "", model: model)
+        let scope: [String: CountsViewStore.Scope] = ["": .manager("assistant")]
+
+        #expect(model.tabCount(.agentsNeedsYou) == .authoritative(2))
+        #expect(model.tabCount(.personaCards) == .authoritative(1))
+        #expect(model.todoNavigationCount == 5)
+        #expect(model.badges == TabBadges(assistant: 1, agents: 2))
+        let availability = model.resolveNavigationCountsEach([.agentsNeedsYou, .inboxUnread], in: scope)
+        #expect(availability.available == [.agentsNeedsYou: 2])
+        #expect(availability.unavailable == [.inboxUnread])
+        #expect(model.resolveNavigationCounts([.agentsNeedsYou, .inboxUnread], in: scope) == .unavailable)
+        #expect(model.appIconCount { 8 } == 0)
+
+        // A later frame updates the cached per-ID answer too.
+        try push(Self.frame("assistant", agents: 3, todos: 6, persona: 2, rev: 2), group: "", model: model)
+        #expect(model.resolveNavigationCountsEach([.agentsNeedsYou, .inboxUnread], in: scope)
+            == CountsAvailability(available: [.agentsNeedsYou: 3], unavailable: [.inboxUnread]))
+        #expect(model.todoNavigationCount == 6)
+    }
+
     @Test func aMixedHubScopeDoesNotUseTheLegacyTotal() async throws {
         let model = try await app([try paired("home"), try paired("old", group: "old")])
         model.countsHello(HubHello(), group: "old")
@@ -246,6 +272,50 @@ struct NavigationCountsTests {
         #expect(model.badges == TabBadges() && model.todoNavigationCount == nil)
         await CacheWrites.drain()
         #expect(StateCache.load(NavigationCounts.cacheName, as: CountsViewStore.Snapshot.self, in: folder) == nil)
+    }
+
+    /// A list read that waits on the steps of Agents at work goes at its window's own end once the Agents badge moves
+    /// (#53196); a frame with the same number leaves it waiting.
+    @Test func aBadgeThatMovesHurriesTheReadWaitingOnSteps() async throws {
+        let model = try await app([paired("home")])
+        try await roster(["assistant"], group: "", model: model)
+        try push(Self.frame("assistant", agents: 1), group: "", model: model)
+        let working = try JSON.decoder.decode(Session.self, from: Data(
+            #"{"machine_id":"mac","session_id":"a0","title":"a0","status":"working","state":"working"}"#.utf8))
+        model.applySessions([working.machineRef: [working]])
+
+        let start = ContinuousClock.now
+        var asked: [Duration] = []
+        var sleepers: [CheckedContinuation<Void, Never>] = []
+        let window = HintWindow(now: { start }, sleep: { wait in
+            asked.append(wait)
+            await withCheckedContinuation { sleepers.append($0) }
+        })
+        var revision = 0
+        let list = SessionListModel<Session>(id: { $0.id }, removalID: { _ in nil }, fetch: { _, _, _ in
+            SessionListPage(sessions: [working], remove: [], hasMore: false, nextCursor: nil, revision: "h\(revision)", total: 1)
+        }, counts: { _ in SessionListCounts(total: 1, machine: [:], project: [:], group: [:], state: [:], revision: "") },
+        waitForHints: {}, hintWindow: window)
+        defer { model.sessionLists.forget(); sleepers.forEach { $0.resume() } }
+        model.sessionLists.bind(model)
+        model.sessionLists.setForTests(list, group: "")
+        await list.load()
+        func step() async {
+            revision += 1
+            let changes = SessionListChanges(since: "h\(revision - 1)", changed: [("mac", "a0")])
+            model.handle(.sessionsList(revision: "h\(revision)", changes: changes), group: "")
+            for _ in 0..<100 { await Task.yield() }
+        }
+        await step()
+        #expect(asked.isEmpty && list.revision == "h1", "the first hint reads at once")
+        await step()
+        #expect(asked == [RuntimeSessionLists.stepsOutOfSight])
+        try push(Self.frame("assistant", agents: 1, rev: 2), group: "", model: model)
+        for _ in 0..<100 { await Task.yield() }
+        #expect(asked.count == 1, "the same number")
+        try push(Self.frame("assistant", agents: 2, rev: 3), group: "", model: model)
+        for _ in 0..<100 { await Task.yield() }
+        #expect(asked == [RuntimeSessionLists.stepsOutOfSight, HintWindow.length])
     }
 
     private func app(_ pairings: [PairedHub]) async throws -> AppModel {

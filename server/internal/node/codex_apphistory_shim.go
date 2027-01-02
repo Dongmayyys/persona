@@ -3,13 +3,16 @@ package node
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"path/filepath"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -47,7 +50,7 @@ func (n *Node) codexAppHistoryEnabled() bool {
 
 // codexAppHistoryDir is where the transcripts of App chats with no rollout are written ("" without a state directory, or
 // in a scoped node, which reads transcripts only from its own directories).
-func (n *Node) codexAppHistoryDir() string {
+func (n *Node) CodexAppHistoryDir() string {
 	if !n.codexAppHistoryEnabled() {
 		return ""
 	}
@@ -55,36 +58,36 @@ func (n *Node) codexAppHistoryDir() string {
 }
 
 // codexAppHistoryWritable reports whether src can have an App history file on this node.
-func (n *Node) codexAppHistoryWritable(src codexSource) bool {
-	return n.codexAppHistoryEnabled() && validID(src.thread)
+func (n *Node) codexAppHistoryWritable(src codexdaemon.Source) bool {
+	return n.codexAppHistoryEnabled() && validID(src.Thread())
 }
 
 // codexAppHistoryFile is where the transcript of src, an App chat with no rollout, is written ("" when none can be).
-func (n *Node) codexAppHistoryFile(src codexSource) string {
+func (n *Node) codexAppHistoryFile(src codexdaemon.Source) string {
 	if !n.codexAppHistoryWritable(src) {
 		return ""
 	}
-	return filepath.Join(n.codexAppHistoryDir(), codexhome.CodexHomeTag(src.home)+"-"+src.thread+".jsonl")
+	return filepath.Join(n.CodexAppHistoryDir(), codexhome.CodexHomeTag(src.Home())+"-"+src.Thread()+".jsonl")
 }
 
 // withoutGoneRollout clears a source's rollout when the file is gone: the registry keeps a path once known (the App
 // deletes a rollout after moving its history into the database), as listedCodexSource does for the list.
-func withoutGoneRollout(src codexSource, pass *listFS) codexSource {
-	src.path = codexhistory.KeepExistingRollout(src.path, func(path string) (string, error) {
+func withoutGoneRollout(src codexdaemon.Source, pass *sessionlist.Files) codexdaemon.Source {
+	src = src.WithPath(codexhistory.KeepExistingRollout(src.Path(), func(path string) (string, error) {
 		return resolveCodexRolloutPath(path, pass)
-	})
+	}))
 	return src
 }
 
 // codexAppHistoryPath returns the existing projection for a rolloutless App chat or a paginated continuation.
 // Ordinary chats keep their rollout as the transcript. The list's shared existence check avoids extra work (#5970).
-func (n *Node) codexAppHistoryPath(src codexSource, pass *rolloutRound) string {
+func (n *Node) codexAppHistoryPath(src codexdaemon.Source, pass *rolloutRound) string {
 	if !n.codexAppHistoryWritable(src) {
 		return ""
 	}
 	rolloutless := func() bool { // an App chat whose rollout is gone, as the App still lists it
 		src := withoutGoneRollout(src, pass.files())
-		if src.path != "" {
+		if src.Path() != "" {
 			return false
 		}
 		_, ok := codexAppThreadOfIn(src, pass)
@@ -95,7 +98,7 @@ func (n *Node) codexAppHistoryPath(src codexSource, pass *rolloutRound) string {
 		return ""
 	}
 	p := n.codexAppHistoryFile(src)
-	if _, err := pass.files().pathPresence(p); err != nil {
+	if _, err := pass.files().PathPresence(p); err != nil {
 		return ""
 	}
 	if paginated && !codexdesktop.IsContinuationPath(t.RolloutPath) && !rolloutless() {
@@ -107,30 +110,30 @@ func (n *Node) codexAppHistoryPath(src codexSource, pass *rolloutRound) string {
 }
 
 // codexAppHistoryChat: session id is an App chat with no rollout, whose transcript comes from the App's database.
-func (n *Node) codexAppHistoryChat(id string) (codexSource, appdb.Thread, bool) {
+func (n *Node) CodexAppHistoryChat(id string) (codexdaemon.Source, appdb.Thread, bool) {
 	if t, ok := n.traexThread(id); ok {
-		return codexSource{home: n.traexHome(), thread: id}, t, true
+		return codexdaemon.NewSource(n.traexHome(), id, ""), t, true
 	}
-	src, ok := n.codexSource(id)
-	if !ok || n.codexBlocked(id) || n.ownedAssistantSource(id) { // as findTranscriptPath: no transcript of these here
-		return codexSource{}, appdb.Thread{}, false
+	src, ok := n.codexPool.Source(id)
+	if !ok || n.CodexBlocked(id) || n.ownedAssistantSource(id) { // as findTranscriptPath: no transcript of these here
+		return codexdaemon.Source{}, appdb.Thread{}, false
 	}
 	t, paginated := codexPaginatedThreadOf(src)
 	if paginated {
-		if _, thread, err := n.codexOwner(id); err == nil && thread.path != "" {
-			t.RolloutPath = thread.path
+		if _, thread, err := n.codexPool.Owner(id); err == nil && thread.Path() != "" {
+			t.RolloutPath = thread.Path()
 		}
 		if codexdesktop.IsContinuationPath(t.RolloutPath) {
 			return src, t, true
 		}
 	}
 	src = withoutGoneRollout(src, nil)
-	if src.path != "" || rolloutPath(src.home, src.thread) != "" {
-		return codexSource{}, appdb.Thread{}, false // a rollout is there: it is the transcript
+	if src.Path() != "" || codexhistory.RolloutPath(src.Home(), src.Thread()) != "" {
+		return codexdaemon.Source{}, appdb.Thread{}, false // a rollout is there: it is the transcript
 	}
 	app, ok := codexAppThreadOfIn(src, nil)
 	if !ok {
-		return codexSource{}, appdb.Thread{}, false
+		return codexdaemon.Source{}, appdb.Thread{}, false
 	}
 	if paginated {
 		return src, t, true
@@ -140,8 +143,11 @@ func (n *Node) codexAppHistoryChat(id string) (codexSource, appdb.Thread, bool) 
 
 // refreshCodexAppHistory updates the App's transcript after database changes. Only one writer may update the file at
 // a time across processes. Use refreshCodexAppHistoryCtx to bound the read by a caller's own context.
-func (n *Node) refreshCodexAppHistory(id string) error {
-	return n.refreshCodexAppHistoryCtx(context.Background(), id)
+func (n *Node) RefreshCodexAppHistory(id string) error {
+	return n.RefreshCodexAppHistoryCtx(context.Background(), id)
+}
+func (p handoffCatalog) RefreshHistory(id string) error {
+	return p.n.RefreshCodexAppHistoryCtx(context.Background(), id)
 }
 
 func pruneCodexAppHistory(dir, tag string, live map[string]appdb.Thread) {
@@ -158,25 +164,25 @@ func writeCodexAppHistory(ctx context.Context, db string, t appdb.Thread, path s
 		Cwd: t.Cwd, Source: t.Source, UpdatedAtMs: t.UpdatedAtMs, IncludeRunning: t.IncludeRunning,
 	}, path, mark, grow, codexhistory.WriteDeps{
 		ResolveProgram: codexhistory.SQLiteProgram,
-		OpenRollout:    codexRolloutReader,
+		OpenRollout:    transcript.OpenRollout,
 		ProjectItem:    transcript.ProjectCodexAppItem,
 	})
 }
 
-func (n *Node) pollCodexHistoryReply(w *watch, historyReady bool) {
-	if w.ctx.Err() != nil || n.codexHistoryHasLiveSource(w.id) {
-		w.historyReply = codexdesktop.HistoryReply{}
+func (n *Node) PollCodexHistoryReply(w *stream.Watch[watchCLI], historyReady bool) {
+	if w.Context().Err() != nil || n.codexHistoryHasLiveSource(w.ID()) {
+		w.Local().historyReply = codexdesktop.HistoryReply{}
 		return
 	}
-	src, thread, ok := n.codexAppHistoryChat(w.id)
+	src, thread, ok := n.CodexAppHistoryChat(w.ID())
 	if !ok || thread.IncludeRunning || !n.codexAppHistoryWritable(src) {
 		return
 	}
 	leaf := ""
-	if running, _ := n.codexDesktopProcessRunning(src.home); running {
+	if running, _ := n.codexPool.DesktopProcessRunning(src.Home()); running {
 		leaf = codexHistoryPreviewThread(src, thread)
 	}
-	reply, changed := w.historyReply.Poll(w.ctx, codexhistory.HistoryDBPath(src.home, codexNumberedDBGlob), leaf, time.Now(), historyReady, querySQLite)
+	reply, changed := w.Local().historyReply.Poll(w.Context(), codexhistory.HistoryDBPath(src.Home(), codexNumberedDBGlob), leaf, time.Now(), historyReady, querySQLite)
 	if !changed {
 		return
 	}
@@ -184,14 +190,14 @@ func (n *Node) pollCodexHistoryReply(w *watch, historyReady bool) {
 	n.deltaOrder.Lock()
 	defer n.deltaOrder.Unlock()
 	// The app-server may have taken over while SQLite was reading. Give it the live-text channel.
-	if w.ctx.Err() != nil || n.codexHistoryHasLiveSource(w.id) {
-		w.historyReply = codexdesktop.HistoryReply{}
+	if w.Context().Err() != nil || n.codexHistoryHasLiveSource(w.ID()) {
+		w.Local().historyReply = codexdesktop.HistoryReply{}
 		return
 	}
-	n.notifyDelta(w.id, reply)
+	n.notifyDelta(w.ID(), reply)
 }
 
 func (n *Node) codexHistoryHasLiveSource(id string) bool {
-	_, thread, err := n.codexOwner(id)
-	return thread.joined || err != nil && !errors.Is(err, errCodexNoOwner)
+	_, thread, err := n.codexPool.Owner(id)
+	return thread.Joined() || err != nil && !errors.Is(err, codexdaemon.ErrNoOwner)
 }

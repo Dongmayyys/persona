@@ -7,11 +7,11 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -111,8 +111,8 @@ func TestPublishedListFoldsChildren(t *testing.T) {
 // to-dos, for the machine it folds only, and folds them as hidden rows (fleetinventory's TestFoldSessionsLeavesHiddenOut).
 func TestFoldLeavesReviewersOut(t *testing.T) {
 	s := withKnowledge(&Service{})
-	s.todos.todos = map[string]*Todo{"todo_r": {ID: "todo_r", Title: "x",
-		Agents: []TodoAgent{{MachineID: "m1", SessionID: "reviewer", Source: todobook.SourceReview}}}}
+	seedTodoMap(s, map[string]*todobook.Todo{"todo_r": {ID: "todo_r", Title: "x",
+		Agents: []todobook.TodoAgent{{MachineID: "m1", SessionID: "reviewer", Source: todobook.SourceReview}}}})
 	again := []proto.Session{
 		foldRow("lead", proto.StateIdle, nil),
 		foldRow("reviewer", proto.StateNeedsYou, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "lead" }),
@@ -210,9 +210,9 @@ func TestPublishedListFoldsCrossMachineSubagent(t *testing.T) {
 	})
 
 	// Register durable subagent link in manager index (as a2aStart / a2aLaunched does).
-	ft.s.recordA2ASubagent(&a2aTask{
-		A2ARow:   db.A2ARow{ID: "task-cross-1", SourceMachine: "mac", SourceSession: "lead", TargetMachine: "box", TargetSession: "sub-box"},
-		TaskBody: a2aBody{Launch: &a2aLaunch{CWD: "/code/app", Subagent: true}},
+	ft.s.recordA2ASubagent(&a2ahop.Task{
+		A2ARow:   assistantwire.A2ARow{ID: "task-cross-1", SourceMachine: "mac", SourceSession: "lead", TargetMachine: "box", TargetSession: "sub-box"},
+		TaskBody: a2ahop.Body{Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true}},
 	})
 	child := proto.Session{SessionID: "sub-box", Status: proto.StatusWorking, Cwd: "/code/app", Agent: "codex"}
 	ft.sessions("box", child)
@@ -252,9 +252,9 @@ func TestFoldInventoryPrunesRemovedMachine(t *testing.T) {
 	ft := newFleetTestNoStore(t)
 	ft.d.add("box", "Box")
 	ft.sessions("mac", proto.Session{SessionID: "lead", Status: proto.StatusIdle, Cwd: "/w/app", Agent: "claude"})
-	ft.s.recordA2ASubagent(&a2aTask{
-		A2ARow:   db.A2ARow{ID: "task-rm-1", SourceMachine: "mac", SourceSession: "lead", TargetMachine: "box", TargetSession: "sub-box"},
-		TaskBody: a2aBody{Launch: &a2aLaunch{CWD: "/code/app", Subagent: true}},
+	ft.s.recordA2ASubagent(&a2ahop.Task{
+		A2ARow:   assistantwire.A2ARow{ID: "task-rm-1", SourceMachine: "mac", SourceSession: "lead", TargetMachine: "box", TargetSession: "sub-box"},
+		TaskBody: a2ahop.Body{Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true}},
 	})
 	ft.sessions("box", proto.Session{SessionID: "sub-box", Status: proto.StatusWorking, Cwd: "/code/app", Agent: "codex"})
 	waitFor(t, "mac parent rolls up box subagent", func() bool {
@@ -283,9 +283,9 @@ func TestFoldInventoryPrunesRemovedMachine(t *testing.T) {
 func TestFoldInventoryRefreshesPendingInteractionOnFoldChange(t *testing.T) {
 	ft := newFleetTestNoStore(t)
 	ft.d.add("box", "Box")
-	ft.s.recordA2ASubagent(&a2aTask{
-		A2ARow:   db.A2ARow{ID: "task-ix-1", SourceMachine: "mac", SourceSession: "lead", TargetMachine: "box", TargetSession: "sub-box"},
-		TaskBody: a2aBody{Launch: &a2aLaunch{CWD: "/code/app", Subagent: true}},
+	ft.s.recordA2ASubagent(&a2ahop.Task{
+		A2ARow:   assistantwire.A2ARow{ID: "task-ix-1", SourceMachine: "mac", SourceSession: "lead", TargetMachine: "box", TargetSession: "sub-box"},
+		TaskBody: a2ahop.Body{Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true}},
 	})
 	// Child arrives BEFORE parent is listed, with an active pending interaction.
 	ft.sessions("box", proto.Session{SessionID: "sub-box", Status: proto.StatusBlocked, Cwd: "/code/app", Agent: "codex"})

@@ -27,12 +27,12 @@ func TestTaskScopeInvalidatesTerminalReview(t *testing.T) {
 			judgeError error
 			wantSignal string
 		}{
-			{name: "added criterion", change: "add", verdict: verdictNotDone, wantSignal: sigIdle},
+			{name: "added criterion", change: "add", verdict: verdictNotDone, wantSignal: supervisequeue.SigIdle},
 			{name: "replaced criteria", change: "replace", verdict: verdictUnsure, wantSignal: supervisequeue.SigUnjudged},
-			{name: "removed criterion", change: "remove", verdict: verdictNotDone, wantSignal: sigIdle},
+			{name: "removed criterion", change: "remove", verdict: verdictNotDone, wantSignal: supervisequeue.SigIdle},
 			{name: "judge unavailable", change: "add", judgeError: errors.New("judge unavailable"), wantSignal: supervisequeue.SigUnjudged},
 			{name: "completed follow-up", change: "add", verdict: verdictDone, wantSignal: supervisequeue.SigReview},
-			{name: "existing rework round", change: "add", round: 1, verdict: verdictNotDone, wantSignal: sigIdle},
+			{name: "existing rework round", change: "add", round: 1, verdict: verdictNotDone, wantSignal: supervisequeue.SigIdle},
 			{name: "same criteria", change: "same", verdict: verdictNotDone},
 			{name: "reordered criteria", change: "reorder", verdict: verdictNotDone},
 			{name: "expected time only", change: "time", verdict: verdictNotDone},
@@ -45,8 +45,8 @@ func TestTaskScopeInvalidatesTerminalReview(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				prior := TaskReview{At: time.Now().Add(-time.Hour), Verdict: state, Note: "The earlier scope was reviewed"}
-				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+				prior := todobook.TaskReview{At: time.Now().Add(-time.Hour), Verdict: state, Note: "The earlier scope was reviewed"}
+				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 					v.State, v.Round = state, c.round
 					v.Reviews = append(v.Reviews, prior)
 					v.Criteria[0].State, v.Criteria[0].Evidence = "met", "Earlier evidence"
@@ -104,7 +104,7 @@ func TestTaskScopeInvalidatesTerminalReview(t *testing.T) {
 				s.superviseJudged(ctx, current, time.Now(), turns.TaskDoneCheck{Verdict: c.verdict, Reason: "Follow-up result"}, c.judgeError)
 				s.supervise.mu.Lock()
 				defer s.supervise.mu.Unlock()
-				for _, kind := range []string{sigIdle, supervisequeue.SigUnjudged, supervisequeue.SigReview} {
+				for _, kind := range []string{supervisequeue.SigIdle, supervisequeue.SigUnjudged, supervisequeue.SigReview} {
 					_, pending := s.supervise.pending[todo.ID+"|"+kind]
 					_, sent := s.supervise.sent[todo.ID+"|"+kind]
 					if got, want := pending || sent, kind == c.wantSignal; got != want {
@@ -124,9 +124,9 @@ func TestTaskScopePersistsInvalidatedReview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prior := TaskReview{At: time.Now().Add(-time.Hour), Verdict: todobook.ReviewAccepted, Note: "Earlier report accepted"}
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-		v.State, v.Reviews = todobook.ReviewAccepted, []TaskReview{prior}
+	prior := todobook.TaskReview{At: time.Now().Add(-time.Hour), Verdict: todobook.ReviewAccepted, Note: "Earlier report accepted"}
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
+		v.State, v.Reviews = todobook.ReviewAccepted, []todobook.TaskReview{prior}
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -194,7 +194,7 @@ func TestAgentSendRescopeRestoresMainSupervision(t *testing.T) {
 	waitFor(t, "the original review message", func() bool { return len(f.noticesTo("conv1")) == 1 })
 	if _, err := runJSON(t, s, "conv1", "task_review", map[string]any{
 		"todo_id": todo.ID, "verdict": todobook.ReviewAccepted, "note": "The original work is accepted",
-		"checks": []ReviewCheck{{
+		"checks": []todobook.ReviewCheck{{
 			Criterion: "The investigation report is delivered", Met: true,
 			Evidence: "The investigation report is complete",
 		}},

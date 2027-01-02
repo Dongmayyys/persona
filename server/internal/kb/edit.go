@@ -2,6 +2,7 @@ package kb
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -81,6 +82,11 @@ func (s *Store) putEntity(kind, id string, v any, t *Tagging, manual bool, repla
 	return err
 }
 
+func (s *Store) putEntityContext(ctx context.Context, kind, id string, v any, t *Tagging, manual bool) error {
+	_, err := s.putEntityOverlayContext(ctx, kind, id, v, t, manual, "metadata", nil)
+	return err
+}
+
 // putEntityWritten is putEntity that also reports whether the file on disk was actually written.
 func (s *Store) putEntityWritten(kind, id string, v any, t *Tagging, manual bool, replay ...replayMetadataEdit) (bool, error) {
 	return s.putEntityOverlayWithWhat(kind, id, v, t, manual, "metadata", nil, replay...)
@@ -109,15 +115,17 @@ func (s *Store) createProjectEntity(p *Project, opID, payloadSum string) (create
 		return false, ErrReadOnly
 	}
 	s.metaMu.Lock()
+	var writtenMeta []byte
 	defer func() {
 		s.metaMu.Unlock()
 		if err == nil && created {
 			s.notify(KindProject, p.Slug, "metadata")
+			s.notifyContextPut(KindProject, p.Slug, writtenMeta, "", false)
 		}
 	}()
 	path := s.entityPath(KindProject, p.Slug)
 	current := map[string]json.RawMessage{}
-	exists, err := readRegularJSONStrict(path, &current)
+	exists, err := s.readCodecJSONStrict(path, &current)
 	if err != nil {
 		return false, err
 	}
@@ -146,10 +154,10 @@ func (s *Store) createProjectEntity(p *Project, opID, payloadSum string) (create
 	if err != nil {
 		return false, err
 	}
-	if err := writeJSONExclusive(path, incoming); err != nil {
+	if err := s.writeEntityJSONExclusive(KindProject, p.Slug, path, incoming); err != nil {
 		if errors.Is(err, fs.ErrExist) {
 			existing := map[string]json.RawMessage{}
-			found, rerr := readRegularJSONStrict(path, &existing)
+			found, rerr := s.readCodecJSONStrict(path, &existing)
 			if rerr != nil {
 				return false, rerr
 			}
@@ -177,6 +185,7 @@ func (s *Store) createProjectEntity(p *Project, opID, payloadSum string) (create
 	s.bumpCountsVersion()
 	restoreWrittenEntity(after, p)
 	p.Persisted = true
+	writtenMeta = after
 	created = true
 	return true, nil
 }
@@ -258,6 +267,10 @@ func writeFileCreateExcl(p string, data []byte) error {
 }
 
 func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, manual bool, what string, overlay func(incoming, current map[string]json.RawMessage), replay ...replayMetadataEdit) (written bool, err error) {
+	return s.putEntityOverlayContext(nil, kind, id, v, t, manual, what, overlay, replay...)
+}
+
+func (s *Store) putEntityOverlayContext(ctx context.Context, kind, id string, v any, t *Tagging, manual bool, what string, overlay func(incoming, current map[string]json.RawMessage), replay ...replayMetadataEdit) (written bool, err error) {
 	if what == "" {
 		what = "metadata"
 	}
@@ -276,9 +289,11 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 		s.mu.Lock()
 	}
 	changed := false
+	metaCommitted := false
 	summaryChanged := false
 	entityHasStyle := false
 	skipped := false
+	var committedMeta []byte
 	defer func() {
 		if kind == KindChat {
 			s.mu.Unlock()
@@ -296,6 +311,9 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 		if err == nil && summaryChanged {
 			s.notify(kind, id, "summary")
 		}
+		if metaCommitted || summaryChanged {
+			s.notifyContextPut(kind, id, committedMeta, "", false, ctx)
+		}
 	}()
 	if kind == KindChat {
 		if err := s.pendingIngestLocked(id); err != nil {
@@ -308,9 +326,9 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 	if len(replay) != 0 {
 		replayEdit = replay[0]
 	}
-	read := readJSON
+	read := s.readCodecJSON
 	if replayEdit.opID != "" {
-		read = readRegularJSONStrict
+		read = s.readCodecJSONStrict
 	}
 	exists, err := read(path, &current)
 	if err != nil {
@@ -428,8 +446,10 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 	after, _ := json.Marshal(incoming)
 	changed = !exists || !bytes.Equal(before, after)
 	if changed {
-		err = writeJSON(path, incoming)
+		err = s.writeEntityJSON(kind, id, path, incoming)
 		if err == nil {
+			metaCommitted = true
+			committedMeta = after
 			s.reads.invalidate(kind)
 			// Count the write while metaMu is held: a reader taking the lock next must not see the new file under the
 			// old MutationVersion (notify bumps it again after the unlock).
@@ -533,6 +553,8 @@ func (s *Store) editChat(id string, edit func(c *Chat)) (*Chat, bool, error) {
 
 // editChatAs is editChat for a write that may not be the user's own (manual false keeps locked fields).
 func (s *Store) editChatAs(id string, manual bool, edit func(c *Chat), replay ...replayMetadataEdit) (*Chat, bool, error) {
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.chatMu.Lock()
 	defer s.chatMu.Unlock()
 	if err := s.recoverIngest(id); err != nil {
@@ -633,6 +655,10 @@ func (s *Store) putSummary(kind, id, text string, manual bool, writer ...string)
 }
 
 func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer ...string) error {
+	return s.saveSummaryContext(nil, kind, id, text, manual, retain, writer...)
+}
+
+func (s *Store) saveSummaryContext(ctx context.Context, kind, id, text string, manual, retain bool, writer ...string) error {
 	if s.readOnly {
 		return ErrReadOnly
 	}
@@ -656,7 +682,7 @@ func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer .
 		Mode          string `json:"project_mode"`
 		SummaryPolicy string `json:"summary_policy"`
 	}
-	exists, err := readJSON(s.entityPath(kind, id), &t)
+	exists, err := s.readCodecJSON(s.entityPath(kind, id), &t)
 	if err != nil {
 		unlock()
 		return err
@@ -682,7 +708,6 @@ func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer .
 		unlock()
 		return nil
 	}
-	path := s.path(kind, id, "summary.md")
 	next := []byte(strings.TrimSpace(text) + "\n")
 	// An explicit kb_update/API write (writer names its source) must fail with actionable guidance instead of
 	// silently truncating what the caller asked to persist. Background and derived writers carry no writer and are
@@ -694,8 +719,8 @@ func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer .
 		}
 		next = clampSummaryBytes(next)
 	}
-	old, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	old, _, err := s.readSummaryBytes(kind, id)
+	if err != nil {
 		unlock()
 		return err
 	}
@@ -704,9 +729,11 @@ func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer .
 	if (kind == KindProject || kind == KindChat) && (changed || manual) {
 		err = s.beginUnkeyedSummaryWrite(kind, id)
 	}
+	summaryCommitted := false
 	if err == nil && changed {
-		err = writeFile(path, next)
+		err = s.writeSummaryBytes(kind, id, next)
 		if err == nil {
+			summaryCommitted = true
 			// Count the write while metaMu is held so readers observing the new summary also see a newer MutationVersion.
 			s.bumpMutationVersion()
 		}
@@ -745,6 +772,9 @@ func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer .
 	if err == nil && changed {
 		s.notify(kind, id, "summary")
 	}
+	if summaryCommitted {
+		s.notifyContextPut(kind, id, nil, string(next), true, ctx)
+	}
 	if metaChanged {
 		s.notify(kind, id, "metadata")
 	}
@@ -763,7 +793,7 @@ func protectUpdate(u Update, t *Tagging, le linkEdit) {
 	for key, set := range map[string]bool{
 		"name": u.Name != "", "project_kind": u.Kind != "", "status": u.Status != "", "goal": u.Goal != "", "my_role": u.MyRole != "", "note": u.Note != "", "summary": u.Summary != "",
 		"communication_style": u.CommunicationStyle != nil,
-		"importance":          u.Importance != "", "relevance": u.Relevance != nil, "tags": u.Tags != nil, "dirs": len(u.Dirs) > 0,
+		"importance":          u.Importance != "", "relevance": u.Relevance != nil, "tags": u.Tags != nil, "dirs": len(u.Dirs)+len(u.RemoveDirs) > 0,
 		"aliases": len(u.Aliases)+len(u.RemoveAliases) > 0, "chats": len(u.Chats)+len(u.RemoveChats) > 0, "people": len(u.People)+len(u.RemovePeople) > 0, "projects": len(u.Projects)+len(u.RemoveProjects) > 0,
 	} {
 		if set {

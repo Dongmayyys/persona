@@ -15,6 +15,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -1079,7 +1081,7 @@ func TestApprovedWaitIsNotAskedAgain(t *testing.T) {
 
 const testBrokenModelRouteError = "There's an issue with the selected model (provider/missing-model). It may not exist or you may not have access to it. Run /model to pick a different model."
 
-func brokenModelCardFixture(t *testing.T, supervised bool) (*Service, *fakeHub, Todo, proto.Interaction) {
+func brokenModelCardFixture(t *testing.T, supervised bool) (*Service, *fakeHub, todobook.Todo, proto.Interaction) {
 	t.Helper()
 	ft := newFleetTest(t)
 	s, f := ft.s, ft.f
@@ -1091,15 +1093,15 @@ func brokenModelCardFixture(t *testing.T, supervised bool) (*Service, *fakeHub, 
 	ft.d.setSessions("mac", []proto.Session{row})
 	f.setSessions("mac", row)
 
-	var todo Todo
+	var todo todobook.Todo
 	if supervised {
 		f.settings = &Settings{Main: "main-conv"}
-		todo = Todo{
+		todo = todobook.Todo{
 			ID:          "todo_broken_model",
 			Title:       "Arbitrate report",
 			Origin:      "main-conv",
-			Supervision: &Supervision{Supervisor: "main-conv"},
-			Agents: []TodoAgent{{
+			Supervision: &todobook.Supervision{Supervisor: "main-conv"},
+			Agents: []todobook.TodoAgent{{
 				MachineID: "mac",
 				SessionID: row.SessionID,
 			}},
@@ -1182,7 +1184,7 @@ func TestModelRouteCustomAnswerHandsOffToSupervisor(t *testing.T) {
 	if !ok || !stored.Work.Deferred {
 		t.Fatalf("expected deferred work entry after handoff, got ok=%v work=%+v", ok, stored.Work)
 	}
-	g, pending := pendingSuperviseSignal(s, todo.ID, sigIdle)
+	g, pending := pendingSuperviseSignal(s, todo.ID, supervisequeue.SigIdle)
 	if !pending || !g.Handoff || !strings.Contains(g.Detail, "Switch to Gemini 4") {
 		t.Fatalf("supervisor signal missing replacement instruction: pending=%v signal=%+v", pending, g)
 	}
@@ -1219,7 +1221,7 @@ func TestModelRouteReanswerHandsOffToSupervisor(t *testing.T) {
 	if !strings.Contains(f.eventTypes(), "interaction_reanswered") {
 		t.Fatalf("missing interaction_reanswered event: %s", f.eventTypes())
 	}
-	g, pending := pendingSuperviseSignal(s, todo.ID, sigIdle)
+	g, pending := pendingSuperviseSignal(s, todo.ID, supervisequeue.SigIdle)
 	if !pending || !g.Handoff || !strings.Contains(g.Detail, "Switch to Gemini 4") {
 		t.Fatalf("supervisor signal missing reanswer handoff: pending=%v signal=%+v", pending, g)
 	}

@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -47,7 +49,7 @@ func TestHerdrTUISetModePressesShiftTabUntilTheFooterShowsIt(t *testing.T) {
 	// No footer (a dialog in front): refused after one read, nothing pressed.
 	f.reset()
 	f.setScreen("w1:p2", screenFixture(t, "claude-2.1.312-trust-162.txt"))
-	if err := setModes(t, n, sidB, "plan", ""); rpcCode(err) != screen.DialogOpen {
+	if err := setModes(t, n, sidB, "plan", ""); runtimeextras.RPCCode(err) != screen.DialogOpen {
 		t.Fatalf("err %v", err)
 	}
 	assertTrace(t, f.trace(), []string{readVisible("w1:p2")})
@@ -474,15 +476,15 @@ func TestTerminalEffortRejectsSilentClamp(t *testing.T) {
 func TestTerminalEffortRechecksCLICatalogBeforeTyping(t *testing.T) {
 	n, f, _ := modelQueueFixture(t, proto.StatusWorking, true)
 	queueTestModel(t, n, "sonnet", "xhigh")
-	key := n.home + "\x00claude\x00claude\x00" + n.catalogFingerprint("claude")
-	_, err := readLauncherModelsCache(key, true, nil, func() (proto.LauncherModels, error) {
+	key := n.home + "\x00claude\x00claude\x00" + n.launcherConfig().CatalogFingerprint("claude")
+	_, err := launchers.ReadModels(key, true, nil, func() (proto.LauncherModels, error) {
 		return proto.LauncherModels{Models: []proto.AgentModel{{ID: "sonnet", Resolved: "claude-sonnet-4-6", Efforts: []string{"low", "medium", "high", "max"}}}}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.setStatus(proto.StatusIdle)
-	if err := n.terminalEdits().ApplyQueuedModelLocked(t.Context(), sidA); rpcCode(err) != "bad_request" || len(f.typed()) != 0 {
+	if err := n.terminalEdits().ApplyQueuedModelLocked(t.Context(), sidA); runtimeextras.RPCCode(err) != "bad_request" || len(f.typed()) != 0 {
 		t.Fatalf("unexpected application: %v, typed=%v", err, f.typed())
 	}
 	if q := n.switching().QueuedModel(sidA); q == nil || q.Error == "" {
@@ -495,7 +497,7 @@ func TestTerminalPermissionWaitsForHookThenApplies(t *testing.T) {
 	knownProcess(t, n, 4101)
 	events := modeRestartEvents(t, n)
 	n.noteModes(sidA, proto.ModeBypass, "")
-	leave := n.enterActiveAsk(context.Background(), proto.Interaction{SessionID: sidA})
+	leave := n.Enter(context.Background(), proto.Interaction{SessionID: sidA})
 	cycleModes(t, f, "w1:p1", "acceptEdits")
 	if err := setModes(t, n, sidA, proto.ModeDefault, ""); err != nil {
 		t.Fatal(err)

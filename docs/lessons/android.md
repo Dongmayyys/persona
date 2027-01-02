@@ -1,5 +1,68 @@
 # Lessons: Android
 
+## Compare the decision where both inputs still exist (#53433)
+
+A single pick closes Android's Other editor by removing its key. Rust retains that one empty key;
+other empty entries still matter. A server fold request is not a settled round. Look for the original
+opening in the inline presentation, including open and grouped summaries. Check page order and tool
+identity before slicing. For Agents, opt into the published five-phase view: the legacy order cannot
+check rank, and an equal latest time can put two computers in a different order.
+
+## Compare only the section or symbol the reader actually chose (#53314)
+
+All chats is flat and unlimited. Recent spends places differently on active rows, and two updates in
+one millisecond can sort differently. Do not submit an ambiguous snapshot or use the limited section
+as the oracle for both. Chat search reads ordered fields, not the owner index. A page without a title
+can display a local filename. For icons, check the reader and the suffix before comparing the selected
+slot: an attachment and a browser row need not agree. Directories have no native file kind.
+
+## A final delivery frame is not a manager notification (#53184)
+
+Compare the ask reply before applying any early socket settlement. A successful `none` means the supervisor took
+it; a recorded refusal with `none` is a failed delivery. An empty operation ID has no receipt. A `todo_send_state`
+frame contains neither the manager event nor its `handed` bit. Never manufacture either from the status the
+tracker returned. Compare pending registration before any notification and count terminal frames as unsupported.
+
+## A published bot row is not a node roster (#53045)
+
+Check the words the Agents list actually selected and the order of the filtered rows. The app has no
+node home ID or folder grant, so a text replay cannot verify reachability, status or permission to send.
+Use the published row ID for pins. For a tray, sample pending cards before ownership filtering, not just
+those the tray kept. For a due refresh, compare one clock sample and the returned board together. Never
+start a second timer or another request to observe the delay.
+
+## A null session row loses the reason (#52981)
+
+`lookupLink` returns the same empty row for a deleted session and a non-detail. A 404 on the exact list can also
+continue to `/info` instead of allowing prefix matching. Capture each lookup separately in Debug, before group ID
+translation. Compare the buffered reply and the feature flag that the actual reader used, then check its returned
+row, continued request or propagated failure. Never repeat a network read for diagnostics.
+
+## Compare a relative time before formatting it (#52927)
+
+The chat and Agents readers floor elapsed units, even across midnight. The shared rule can choose a
+calendar date or round up instead. Pass both original instants, the viewing zone and the actual selected
+unit and count. Reconstructing the answer from a translated string or a second clock reading hides drift.
+
+## Sample at the caller of a JVM-only reader (#52883)
+
+The same domain jar reaches Debug and Release. A callback in `injectedOf` would ship even when nobody
+installs it. Sample the actual return value where Android has build variants. Put cross-module method
+references in the Debug app and compare unshrunk synthetic members against the base, not just the APK.
+
+## Replay the original quota instant and reset string (#52757)
+
+`liveAccounts` compares sample ages in whole epoch seconds and treats an invalid reset as absent. Reformatting
+an invalid reset as null or taking a second clock reading hides real differences. Pass the caller's instant
+and raw timestamps, and compare the retained window objects by their original indices, not by label.
+
+## Compare the local snapshot, not the manager overlay (#52366)
+
+`Session` can fill an absent state from `status`. After decoding, an idle row with pending interactions
+cannot tell a triage replay whether the hub supplied that state. Likewise `Supervision` does not retain
+`parked` hold details. A shadow must report unsupported inputs separately from native failures and matches.
+Observe local entries before applying the manager tray. Test both the real Kotlin readers and the JNI bridge.
+
 ## An open chat can be folded under another one (#50240)
 
 A bot's old main chat and its closed chats become side sessions of the new main chat. `rememberChildSessionHome` reads the
@@ -295,6 +358,19 @@ keys match, a new worktree's test task can come `FROM-CACHE` with no pictures, a
 undeclared output is only safe where the task cannot be restored, so `--tests` runs (how screenshots are captured)
 skip the build cache (`android/build-logic/convention/src/main/kotlin/persona/buildlogic/TestRuns.kt`), and a
 whole-suite capture adds `--rerun`.
+
+## A missing export does not guarantee an unchanged Release dependency graph (#51974)
+
+A host-only projection can add a parser to Android even when its JNI and C symbols are absent. Check the
+normal and build dependencies with `cargo tree` for the actual target and feature set. Give each variant's
+notice task the same features as the library and track the Cargo manifests as inputs: enabling an optional
+dependency already in the lockfile need not change `Cargo.lock`. Test the export guard against debug too.
+
+## Inbox substring search is not whole-string lowercasing (#52084)
+
+Kotlin's `contains(ignoreCase = true)` compares one character at a time. Lowercasing the whole field and
+query separately can miss a Greek sigma at a word boundary. Full case folding can instead match two letters
+against a single sharp s. Compare both matches and nonmatches with `InboxList.kt` when sharing this predicate.
 
 ## Native libraries on a Windows host (#32355)
 
@@ -1292,6 +1368,12 @@ warnings separate from the lines actually acknowledged with OK, and queue a noti
 after the current OK and while no newer operation is running. Test early success on first start and retry, historical
 success/failure/cancellation followed by old running packets, and two successful operations whose late warnings overlap.
 
+## Compare before resolving old-hub views (#52150)
+
+By the time the shell sees a session, `withAgentViews` has already filled missing views. Rejecting every viewed
+row there skips even old hubs. Stripping every view instead compares a different contract. Capture the original
+and resolved lists together at `agentViewedSessions`, and count skips separately from matches and mismatches.
+
 ## Shadow comparisons require equivalent contracts (#7448)
 
 A shared field name does not imply shared semantics: Kotlin continuity's per-input `verified` can be true for restored
@@ -1507,6 +1589,26 @@ The card of a bot's chat says `bot.blocked` and names the bot, and the app locke
 when only the folder that chat works in is blocked. Widening a word because it carries a bigger name takes messages off the queue and
 notices off the shade that have nothing to do with it. Hold what the word is about, and ask the one who speaks for the rest.
 
+## A cancelled coroutine runs on through blocking calls (#53157)
+
+`cancel()` ends a coroutine only where it suspends or asks. The startup cleanup made four `commit()` calls in a row, so a start that was
+stopped still wrote all of them, and the 2 s that `ConnectionRuntime.stop()` waits could run out on a slow disk. Ask `ensureActive()` before
+each blocking step, deletes included. Set the mark that says "done" last, and only while still active, so that the next start does an interrupted job again.
+`PersonaAppTeardownTest` was right to fail: what is left when `onTerminate()` returns runs on into Robolectric's reset. Never let that test
+wait for it afterwards.
+
+## An answer without a row settles nothing (#51926)
+
+The main chat reads the row of a session whose card was passed up, to learn whether it is hidden. No row was taken for "not hidden", so
+the card showed its question, opened the answer stack and was counted: on every opening until the first answer, and for good once an
+empty 200 came while the session's manager was away. The read had even moved its revision on, so no later hint or reconnect asked again,
+and a task whose working Agent lost its row in the same read said "Stopped".
+
+Four outcomes need four names: a row, an archived row, no row, a failure. Keep what the last row said of a restriction until another row
+lifts it, and let time, silence and an older answer lift nothing. What is not known is a state of its own to draw: the card stays counted
+and can be opened, but says nothing and opens nothing by itself. Hiding every card without a row would lose the ordinary ones.
+Asking again needs a bound that does not depend on being right: 1, 2, 4, ... hints apart costs a deleted session a handful of reads.
+
 ## A click is not always a touch (#50669)
 
 Holding back early touches on a question card's Skip (#36795) left the other way in open: `ACTION_CLICK` from an accessibility service
@@ -1516,3 +1618,10 @@ control that ends something for good must tell the two apart. `performTouchInput
 through the view's `accessibilityNodeProvider`. Do not refuse the click outright, since switch and voice control use it too: ask first
 (`QuestionCancellationTapGuard`). `isSensitiveData` alone does not help: it needs Android 14, and such a service may declare itself an
 accessibility tool.
+
+## Four times a text size is not four characters (#50400)
+
+`(fontSize * 4).toPx()` converts one 60sp size, not four 15sp ones. From Android 14 on, larger sizes grow less with the system's text
+size: at 2x a 15sp character is 28dp wide while 60sp stays near 68dp, so a floor meant for four characters held barely two and a half.
+At 1x both agree, and tests at the default size pass. Convert one character, then multiply: `fontSize.toPx() * 4`. Test such a width at
+1.15x and above, in a window wider than the widest case, since a `width` beyond the window is quietly cut to it.

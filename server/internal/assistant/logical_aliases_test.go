@@ -7,6 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -15,12 +22,6 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"net/http"
-	"slices"
-	"strings"
-	"sync/atomic"
-	"testing"
-	"time"
 )
 
 type logicalExecutionMemStore struct {
@@ -327,7 +328,7 @@ func TestLogicalAliasKeepsTheRegisteredMachine(t *testing.T) {
 			want          bool
 		}{{"root", "former", "current", true}, {"root", "former", "elsewhere", false}, {"root", "former", "", false},
 			{"split", "former", "current", false}, {"rootless", "former", "current", false}, {"rootless", "former", "former", true}} {
-			if s.sameConversationMachine(same.session, same.a, same.b) != same.want || s.sameConversationMachine(same.session, same.b, same.a) != same.want {
+			if s.logicalHistory().SameConversationMachine(same.session, same.a, same.b) != same.want || s.logicalHistory().SameConversationMachine(same.session, same.b, same.a) != same.want {
 				t.Errorf("%s on %q and %q: want %v", same.session, same.a, same.b, same.want)
 			}
 		}
@@ -365,7 +366,7 @@ func TestLogicalAliasKeepsTheRegisteredMachine(t *testing.T) {
 	st.failReads.Store(100)
 	s.logicalChanged()
 	reads := st.reads.Load()
-	if s.sameConversationMachine("other", "former", "current") || st.reads.Load() != reads+1 {
+	if s.logicalHistory().SameConversationMachine("other", "former", "current") || st.reads.Load() != reads+1 {
 		t.Fatalf("compared ids without the index, or read it %d times", st.reads.Load()-reads)
 	}
 	st.failReads.Store(0)

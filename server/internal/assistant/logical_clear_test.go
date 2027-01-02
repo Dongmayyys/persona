@@ -8,8 +8,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/sdk/go/wire"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -22,14 +32,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/testkit"
-	"net/http"
-	"net/http/httptest"
-	"slices"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"testing"
-	"time"
 )
 
 func clearTestDevices(announced bool) *devsOver {
@@ -379,7 +381,7 @@ func TestDirectionClearPreservesConversationRelay(t *testing.T) {
 	if calls := devices.callsTo("server", DeviceAssistantSend); len(calls) != 0 {
 		t.Fatalf("relay reached the old physical session: %s", calls)
 	}
-	if n := s.queuedFor("lead-chat"); n != 1 {
+	if n := s.relays.QueueCount("lead-chat"); n != 1 {
 		t.Fatalf("relay did not remain pending in the public conversation: queued=%d", n)
 	}
 	pending, err := d.ConversationInputPending(ctx, "server", "lead-chat")
@@ -457,7 +459,7 @@ func TestDirectionClearPreservesSupervisionReport(t *testing.T) {
 	}
 	// Drive the ordinary supervision digest while the clear still has no target receipt.
 	s.sendDigest(ctx)
-	if n := s.queuedFor("lead-chat"); n != 1 || len(devices.callsTo("server", DeviceAssistantSend)) != 0 {
+	if n := s.relays.QueueCount("lead-chat"); n != 1 || len(devices.callsTo("server", DeviceAssistantSend)) != 0 {
 		t.Fatalf("supervision report is not held in the relay queue: queued=%d sends=%s", n, devices.callsTo("server", DeviceAssistantSend))
 	}
 	pending, err := d.ConversationInputPending(ctx, "server", "lead-chat")
@@ -476,9 +478,9 @@ func TestDirectionClearPreservesSupervisionReport(t *testing.T) {
 	// A queued send is confirmed only by its transcript item, at the ordinary relay retry interval.
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
-	deadline := time.NewTimer(relayLookGap + 5*time.Second)
+	deadline := time.NewTimer(relay.LookGap + 5*time.Second)
 	defer deadline.Stop()
-	for s.queuedFor("lead-chat") != 0 {
+	for s.relays.QueueCount("lead-chat") != 0 {
 		select {
 		case <-deadline.C:
 			t.Fatal("supervision did not acknowledge the delivered transcript item")
@@ -490,7 +492,7 @@ func TestDirectionClearPreservesSupervisionReport(t *testing.T) {
 	if len(calls) != 1 || !strings.Contains(string(calls[0]), `"session_id":"empty-chat"`) {
 		t.Fatalf("report was not delivered exactly once to the new segment: %s", calls)
 	}
-	stored, ok := s.todoNow(todo.ID)
+	stored, ok := s.book().Now(todo.ID)
 	if !ok || stored.DoneAt != nil || stored.Supervision == nil || stored.Supervision.Supervisor != "lead-chat" || stored.Origin != "lead-chat" {
 		t.Fatalf("report or clear changed task ownership: %+v", stored)
 	}
@@ -727,7 +729,7 @@ func TestDirectionClearFirstContext(t *testing.T) {
 	if out.Recovery != "" {
 		t.Fatalf("first context included compaction recovery: %+v", out)
 	}
-	if stored, found := s.todoNow(todo.ID); !found || stored.Origin != "lead-chat" {
+	if stored, found := s.book().Now(todo.ID); !found || stored.Origin != "lead-chat" {
 		t.Fatalf("clear moved direction work: %+v", stored)
 	}
 }
@@ -1036,7 +1038,7 @@ func TestRelaysKeepTheManagedProfile(t *testing.T) {
 				if wake := map[string]any{"text": "wake"}; r.s.a2aHop.A2AAssistantWakeModel(ctx, "server", sid, wake) != nil || wake["launcher"] != nil && wake["launcher"] != "gw-key" {
 					t.Errorf("%s's wake runs on %v, want what it ran", sid, wake["launcher"])
 				}
-				if _, _, err := r.s.sendRelay(ctx, "server", sid, relayMsg{Tool: noticeTool, Text: "Task completed", At: time.Now()}); err != nil {
+				if _, _, err := r.s.sendRelay(ctx, "server", sid, relay.Message{Tool: relay.NoticeTool, Text: "Task completed", At: time.Now()}); err != nil {
 					t.Errorf("a notice relayed to %s: %s", sid, rpcCode(err))
 				}
 				if leave == "no row" {

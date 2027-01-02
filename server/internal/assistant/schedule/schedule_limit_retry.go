@@ -54,7 +54,7 @@ func (s *Component) RunScheduledLimitRetry(ctx context.Context, w DelayedWait, p
 		s.DispatchScheduledLimitRetry(ctx, cur, w)
 		return
 	}
-	if ctx.Err() != nil || s.host.IsStopping() {
+	if ctx.Err() != nil || s.isStopping() {
 		return
 	}
 	// A durable cancellation takes the same claim as a dispatch and revalidates under it. An unclaimed waiter must
@@ -156,14 +156,14 @@ func (s *Component) scheduledLimitRetryDue(ctx context.Context, w DelayedWait) (
 	if res.OK {
 		limitwait.DecorateLimit(&res.Session)
 		movedOn := res.Session.Status == proto.StatusWorking ||
-			(!s.host.SameTurn(res.Session, retry.LimitTurn) && !usagelimit.RefusedWithoutWork(res.Session))
+			(!sameTurn(res.Session, retry.LimitTurn) && !usagelimit.RefusedWithoutWork(res.Session))
 		if movedOn {
 			s.host.Logf("task %s run %s: its conversation went on before retry: not retried", failed.RefID, failed.ID)
 			return Task{}, false, nil
 		}
 	}
 	// An overdue wait can be restored before the first work tick has loaded the conversation's pending wake.
-	if !s.host.LoadWork(rctx) {
+	if !s.loadWork(rctx) {
 		return Task{}, false, errors.New("session work unavailable")
 	}
 	if s.hasPendingTransientWake(failed.MachineID, failed.SessionID) {
@@ -174,7 +174,7 @@ func (s *Component) scheduledLimitRetryDue(ctx context.Context, w DelayedWait) (
 }
 
 func (s *Component) DispatchScheduledLimitRetry(ctx context.Context, cur Task, w DelayedWait) {
-	if ctx.Err() != nil || s.host.IsStopping() {
+	if ctx.Err() != nil || s.isStopping() {
 		s.retainBlockedWait(ctx, w, context.Canceled)
 		return
 	}
@@ -205,7 +205,7 @@ func (s *Component) DispatchScheduledLimitRetry(ctx context.Context, cur Task, w
 		}
 		tracker.waitID, tracker.token = w.ID, w.Claim
 	}
-	if ctx.Err() != nil || s.host.IsStopping() {
+	if ctx.Err() != nil || s.isStopping() {
 		s.retainBlockedWait(ctx, w, context.Canceled)
 		return
 	}
@@ -317,8 +317,8 @@ func (s *Component) recoverScheduledLimitRetry(ctx context.Context, w DelayedWai
 	}
 	if !streak {
 		// the lock screen does not name a task whose name says something sensitive (sceneuse, scene 4)
-		if s.host.ExitRedact(ctx, text, run.SessionID, space) {
-			name, _ = s.host.RedactedNotice(ctx, s.host.Lang(ctx), space)
+		if s.exitRedact(ctx, text, run.SessionID, space) {
+			name, _ = s.redactedNotice(ctx, s.host.Lang(ctx), space)
 		}
 		retryTitle := i18n.T(s.host.Lang(ctx), "assistant-schedule.run_unconfirmed", i18n.Args{"name": name})
 		notifID := "ntf_" + randomHex(8)

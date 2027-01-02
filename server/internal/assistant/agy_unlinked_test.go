@@ -6,20 +6,23 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
-	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/proto"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const testUnlinkedReason = "assistant-tasks.check_agy_unlinked"
 
-func unlinkedPaneFixture(t *testing.T, locale string) (*Service, *fakeHub, Todo, proto.Session) {
+func unlinkedPaneFixture(t *testing.T, locale string) (*Service, *fakeHub, todobook.Todo, proto.Session) {
 	t.Helper()
 	f := newFakeHub().withMachine()
 	f.hello.Locale = locale
@@ -29,9 +32,9 @@ func unlinkedPaneFixture(t *testing.T, locale string) (*Service, *fakeHub, Todo,
 	s := newServiceOn(t, f, nil)
 	linked := time.Now().UTC().Add(-time.Hour)
 	pane := proto.Session{SessionID: "agy-w1-p1", Agent: "agy", PaneID: "w1:p1", Cwd: "/code/app", Status: proto.StatusIdle, UpdatedAt: linked}
-	todo := Todo{ID: "task", Title: "Check the app", Origin: "conv1", CreatedAt: linked,
-		Supervision: &Supervision{Supervisor: "conv1"},
-		Agents:      []TodoAgent{{MachineID: "box", SessionID: pane.SessionID, LinkedAt: linked, Cwd: pane.Cwd, Agent: pane.Agent}}}
+	todo := todobook.Todo{ID: "task", Title: "Check the app", Origin: "conv1", CreatedAt: linked,
+		Supervision: &todobook.Supervision{Supervisor: "conv1"},
+		Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: pane.SessionID, LinkedAt: linked, Cwd: pane.Cwd, Agent: pane.Agent}}}
 	putTodo(s, todo)
 	f.setSessions("box", pane)
 	f.setItems(proto.Item{ID: "agy#0", Seq: 1, Role: "system", Kind: proto.KindNotice, Text: "Transcript unavailable"})
@@ -42,8 +45,8 @@ func unlinkedPaneFixture(t *testing.T, locale string) (*Service, *fakeHub, Todo,
 func unlinkedSupervisorMessage(t *testing.T, s *Service, todoID string) string {
 	t.Helper()
 	g, _ := pendingSuperviseSignal(s, todoID, supervisequeue.SigUnjudged)
-	message := s.agyRelayText(context.Background(), "server", "conv1", relayMsg{
-		Tool: superviseTool, Text: g.Detail, Signals: encodeDigestSignals([]superviseSignal{g}),
+	message := s.agyRelayText(context.Background(), "server", "conv1", relay.Message{
+		Tool: relay.SuperviseTool, Text: g.Detail, Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{g}),
 	})
 	var block struct {
 		XMLName xml.Name `xml:"persona-context"`
@@ -106,7 +109,7 @@ func TestAgyUnlinkedCandidates(t *testing.T) {
 	codex.Agent = "codex"
 	aliased := row("agy-already-assigned", time.Minute)
 	aliased.SetAliases([]string{"agy-old-pane"})
-	putTodo(s, Todo{ID: "other", Title: "Another task", Origin: "conv1", CreatedAt: linked, Agents: []TodoAgent{
+	putTodo(s, todobook.Todo{ID: "other", Title: "Another task", Origin: "conv1", CreatedAt: linked, Agents: []todobook.TodoAgent{
 		{MachineID: "box", SessionID: "agy-old-pane"}, {MachineID: "box", SessionID: "agy-taken"},
 	}})
 	f.setSessions("other-box", row("agy-other-computer", time.Minute))
@@ -205,7 +208,7 @@ func TestAgyUnlinkedWithAnotherAgent(t *testing.T) {
 			s, f, todo, pane := unlinkedPaneFixture(t, "en")
 			pane.LastText = "Stale text from the previous conversation."
 			other := proto.Session{SessionID: "codex-other", Agent: "codex", Cwd: pane.Cwd}
-			todo.Agents = append(todo.Agents, TodoAgent{MachineID: "box", SessionID: other.SessionID, LinkedAt: todo.CreatedAt, Agent: other.Agent})
+			todo.Agents = append(todo.Agents, todobook.TodoAgent{MachineID: "box", SessionID: other.SessionID, LinkedAt: todo.CreatedAt, Agent: other.Agent})
 			putTodo(s, todo)
 			f.setSessions("box", pane, other)
 			f.judge = `{"verdict":"not_done","reason":"One step remains."}`
@@ -308,7 +311,7 @@ func TestAgyUnlinkedManualCheckLanguage(t *testing.T) {
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, r)
 	var public struct {
-		TodoCheck
+		todobook.TodoCheck
 		Applied bool `json:"applied"`
 	}
 	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &public) != nil || !public.Applied ||
@@ -331,15 +334,15 @@ func TestAgyUnlinkedLogicalSwitchQueuesOnlyShortReason(t *testing.T) {
 	candidate := proto.Session{SessionID: "agy-private-conversation", Agent: "agy", SourceKind: proto.SourceRuntime,
 		SourceInstanceID: "agy", Cwd: pane.Cwd, UpdatedAt: time.Now()}
 	f.setSessions("box", pane, candidate)
-	todo := Todo{ID: "unlinked", Title: "Check the app", Origin: root, CreatedAt: linked,
-		Supervision: &Supervision{Supervisor: root, SupervisorSource: "explicit"},
-		Agents:      []TodoAgent{{MachineID: "box", SessionID: pane.SessionID, LinkedAt: linked, Cwd: pane.Cwd, Agent: pane.Agent}}}
+	todo := todobook.Todo{ID: "unlinked", Title: "Check the app", Origin: root, CreatedAt: linked,
+		Supervision: &todobook.Supervision{Supervisor: root, SupervisorSource: "explicit"},
+		Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: pane.SessionID, LinkedAt: linked, Cwd: pane.Cwd, Agent: pane.Agent}}}
 	putTodo(s, todo)
 	reason := i18n.T(s.lang(ctx), checkReasonAgyUnlinked)
-	g := superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigUnjudged, Detail: reason,
-		Unlinked: []turns.UnlinkedPane{{MachineID: "box", SessionID: pane.SessionID, LinkedAt: linked}}}
+	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigUnjudged, Detail: reason,
+		Unlinked: []supervisequeue.UnlinkedPane{{MachineID: "box", SessionID: pane.SessionID, LinkedAt: linked}}}
 	const otherContext = `<persona-context kind="context" title="another notice">Original context.</persona-context>`
-	msg := relayMsg{From: superviseTool, Tool: superviseTool, Text: otherContext + "\n" + reason, Signals: encodeDigestSignals([]superviseSignal{g}), At: time.Now()}
+	msg := relay.Message{From: relay.SuperviseTool, Tool: relay.SuperviseTool, Text: otherContext + "\n" + reason, Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{g}), At: time.Now()}
 	if rendered := s.agyRelayText(ctx, machine, root, msg); !strings.Contains(rendered, candidate.SessionID) {
 		t.Fatalf("fixture did not resolve the candidate for the original recipient: %s", rendered)
 	}

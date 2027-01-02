@@ -178,6 +178,20 @@ type transientTestHost struct {
 	readTurn    func(context.Context) bool
 	pushes      []assistantwire.Notification
 	sendUnknown func(error) bool
+	guestN      int
+}
+
+// wiredOptions returns the construction options mirroring transientTestHost's non-Host collaborators.
+func (h *transientTestHost) wiredOptions() Option {
+	return func(c *Component) {
+		WithModels(h.Models)(c)
+		WithTaskKnowledge(h.TaskKnowledge)(c)
+		WithWorkoutCollaborators(nil, h.PrepareWorkoutRun)(c)
+		WithRuntimeCallbacks(h.Muted, h.PublishSessions, h.SnapshotOld, h.LoadWork, h.WorkEntry, h.TransientTriageOn, h.RetargetFormerMainTask)(c)
+		WithSpacePrivacy(nil, nil, h.ExitRedact, nil, nil)(c)
+		WithSpaceWorkspace(h.PrepareSpace, nil, nil)(c)
+		WithSettingsQueries(h.SettingsMachineID, h.KnownMain, h.DefaultPermissionMode, nil, h.ScheduleFailureTarget)(c)
+	}
 }
 
 func newTransientHarness(t *testing.T, taskID string, runCtx context.Context, sessions ...proto.Session) (*Component, *transientTestHost, *platformtest.FakeBase) {
@@ -198,12 +212,22 @@ func newTransientHarness(t *testing.T, taskID string, runCtx context.Context, se
 		models: models.New(mh),
 		runCtx: watchCtx,
 	}
-	c := NewWithFeatures(h, nil, nil, h.PushRoutine, fakeWaits{}.wired(), WithTestPorts())
+	c := NewWithFeatures(h, nil, nil, h.PushRoutine, fakeWaits{}.wired(), WithTestPorts(), h.wiredOptions())
+	c.stopping = &h.stopping
+	c.lastTurnFn = h.LastTurnItems
+	c.sendUnknownFn = h.SendUnknown
 	c.sched.Loaded = true
 	// Cleanup is outside the bubble, so it can only cancel as a backstop. Each test also waits inside its bubble.
 	t.Cleanup(stopWatchers)
 	c.setTransientRandForTest(func(int64) int64 { return 0 })
 	return c, h, base
+}
+
+func (h *transientTestHost) NewGuestSessionID() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.guestN++
+	return fmt.Sprintf("guest-%d", h.guestN)
 }
 
 func (h *transientTestHost) RunCtx() context.Context {
@@ -266,7 +290,7 @@ func (h *transientTestHost) AppendFeedNotice(context.Context, string, string) er
 }
 func (h *transientTestHost) EnsureScheduledTodos(context.Context) error { return nil }
 func (h *transientTestHost) ScheduledTodo(string) (ScheduledTodo, bool) { return nil, false }
-func (h *transientTestHost) CanSuperviseScheduledTodo(context.Context, string, string) bool {
+func (h *transientTestHost) CanSuperviseScheduledTodo(context.Context, string, string, string) bool {
 	return false
 }
 func (h *transientTestHost) ScheduledTodoAgent(string) (string, string) { return "", "" }
@@ -1252,6 +1276,20 @@ func TestWatchScheduledRunRefusedBriefingDoesNotRetryAndKeepsFallback(t *testing
 			wantFallbacks: 1,
 		},
 		{
+			name:          "account_disabled_503_notifies_once_without_retry",
+			turnErr:       `API Error: 503 {"error":{"code":"account_disabled"}}`,
+			turnKind:      proto.TurnErrorTransient,
+			wantResends:   0,
+			wantFallbacks: 1,
+		},
+		{
+			name:          "account_suspended_429_notifies_once_without_retry",
+			turnErr:       `API Error: 429 {"error":{"type":"account_suspended"}}`,
+			turnKind:      proto.TurnErrorTransient,
+			wantResends:   0,
+			wantFallbacks: 1,
+		},
+		{
 			name:          "transient_503_still_retries",
 			turnErr:       "API Error: 503 Service Unavailable",
 			turnKind:      proto.TurnErrorTransient,
@@ -1782,5 +1820,68 @@ func TestPreDeliveryTransientRetryHonorsRetryAfterAndClamps(t *testing.T) {
 		synctest.Wait()
 		cancel()
 		synctest.Wait()
+	})
+}
+
+func TestWatchScheduledBriefingSkipsRetryOnAccountRestricted503(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		runCtx, cancel := context.WithCancel(context.Background())
+		defer func() { cancel(); synctest.Wait() }()
+		now := time.Now().UTC()
+		sess := proto.Session{
+			MachineID: "mac", SessionID: "chat-1", Assistant: true,
+			Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: now,
+		}
+		c, h, base := newTransientHarness(t, "briefing-job", runCtx, sess)
+		c.SetTurnPoll(time.Second)
+
+		task := Task{
+			ID: "briefing-job", Title: "Morning briefing", Prompt: "Summarize updates",
+			Repeat: RepeatDaily, Time: "08:00", Enabled: true, PreparedBriefing: true,
+			MachineID: "mac", SessionID: "chat-1", LastRun: now,
+		}
+		c.sched.Tasks = []Task{task}
+		run := ScheduleRun{
+			ID: "run_0", Kind: "routine", RefID: task.ID, Title: task.Title,
+			Due: now, At: now, Of: now, Status: RunOK, MachineID: "mac", SessionID: "chat-1",
+		}
+		c.sched.Runs = []ScheduleRun{run}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.WatchScheduledRun(run, task, assistantwire.Device{ID: "mac", Name: "mac", Online: true})
+		}()
+		synctest.Wait()
+		<-time.After(2 * time.Second)
+		synctest.Wait()
+
+		const rawErr = `API Error: 503 {"error":{"code":"account_disabled"}}`
+		h.setItems(proto.Item{ID: "err-1", Role: "assistant", Kind: proto.KindText, Text: rawErr})
+		base.SetSessions("mac", proto.Session{
+			MachineID: "mac", SessionID: "chat-1", Assistant: true,
+			Status: proto.StatusDone, State: proto.StateIdle,
+			TurnError: rawErr, TurnErrorKind: proto.TurnErrorTransient,
+			UpdatedAt: time.Now().UTC(),
+		})
+		// Advance past RunRetryDelay (3m) so any fixed briefing replay would have fired.
+		<-time.After(RunRetryDelay + time.Minute)
+		synctest.Wait()
+
+		select {
+		case <-done:
+		default:
+			t.Fatal("WatchScheduledRun did not finish after account_disabled briefing failure")
+		}
+		if times, _ := h.sendRecords(); len(times) != 0 {
+			t.Fatalf("account_disabled briefing triggered %d automatic retries, want 0", len(times))
+		}
+		if len(c.sched.Runs) != 1 || c.sched.Runs[0].Status != RunFailed {
+			t.Fatalf("runs = %+v, want single failed run without replay", c.sched.Runs)
+		}
+		if c.sched.Tasks[0].DeterministicFails != 1 || c.sched.Tasks[0].FailureBackoffUntil.IsZero() {
+			t.Fatalf("task deterministic backoff not armed: fails=%d until=%v",
+				c.sched.Tasks[0].DeterministicFails, c.sched.Tasks[0].FailureBackoffUntil)
+		}
 	})
 }

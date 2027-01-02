@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -95,7 +97,7 @@ func TestTransientContinueAllowsHerdrIdleOnlyForOpenTaskAgents(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := transientService(t)
 			if tc.openTask {
-				putTodo(s, Todo{ID: "todo-worker", Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}})
+				putTodo(s, todobook.Todo{ID: "todo-worker", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}})
 			}
 			c := apiErrorTurn("s1", "API Error: 503 Service Unavailable")
 			f.setSessions("box", c)
@@ -122,7 +124,7 @@ func TestTransientContinueAllowsHerdrIdleOnlyForOpenTaskAgents(t *testing.T) {
 
 func TestHerdrIdleStillCancelsAnOpenTaskWake(t *testing.T) {
 	s, f := workService(t)
-	putTodo(s, Todo{ID: "todo-worker", Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}})
+	putTodo(s, todobook.Todo{ID: "todo-worker", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}})
 	f.triage = `{"phase":"blocked","on":"external","line":"等 CI","wait":{"what":"CI","then":"跑测试","check_minutes":5}}`
 	c := stopped("s1", "等 CI 结束后跑测试")
 	f.setItems(proto.Item{Kind: proto.KindText, Role: "assistant", Text: c.LastText})
@@ -398,7 +400,7 @@ func TestRateLimitRetryStopsAndNotifiesSupervisor(t *testing.T) {
 	guidance := workT(s.lang(ctx), "rate_limit_recovery")
 	waitFor(t, "rate-limit recovery notice to the supervisor", func() bool {
 		for _, notice := range f.noticesTo(todo.Supervision.Supervisor) {
-			if strings.Contains(notice, "signal="+sigInterrupted) && strings.Contains(notice, guidance) {
+			if strings.Contains(notice, "signal="+supervisequeue.SigInterrupted) && strings.Contains(notice, guidance) {
 				return true
 			}
 		}
@@ -533,7 +535,7 @@ func TestRateLimitRetryNotifiesWhileAnotherWorkerRuns(t *testing.T) {
 	}
 	putSupervisionMode(t, s, "outcomes")
 	f.setHello(func(h *Hello) { h.Agents.Triage.MaxRetries = 1 })
-	todo.Agents = append(todo.Agents, TodoAgent{MachineID: "box", SessionID: "s2"})
+	todo.Agents = append(todo.Agents, todobook.TodoAgent{MachineID: "box", SessionID: "s2"})
 	putTodo(s, todo)
 
 	c := apiErrorTurn("s1", "API Error: Request rejected (429)")

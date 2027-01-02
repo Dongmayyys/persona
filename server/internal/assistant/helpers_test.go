@@ -3,16 +3,17 @@ package assistant
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/update"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/update"
 )
 
 // assertReadonlyUnsupported asserts err is the coded read-only fail-closed refusal
@@ -57,7 +58,7 @@ func (c *cardLocks) waiting(id string) int {
 
 // triageOne is triage reporting only whether it changed the item.
 func (s *Service) triageOne(ctx context.Context, it *record.InboxItem) bool {
-	return s.triage(ctx, s.inboxRef(it)) != nil
+	return s.inbox.triage.One(ctx, s.inboxRef(it)) != nil
 }
 
 // replyInbox is replyInboxFrom from the app with a derived send id.
@@ -79,24 +80,6 @@ func (s *Service) linkTask(ctx context.Context, it *record.InboxItem, tasks []pr
 func (s *Service) accepted(ctx context.Context, id, card string) bool {
 	ok, _ := s.acceptTry(ctx, id, card)
 	return ok.taken
-}
-
-// agentArchiveChanges is when each of machine's archive records last changed, by session id. A later archive/restore
-// supersedes an older delete tombstone. A subsequent explicit delete still works, without a non-atomic write to two
-// settings keys.
-func (svc *Service) agentArchiveChanges(machine string) map[string]time.Time {
-	out := map[string]time.Time{}
-	defer svc.agentArchives.snapshot.Read()()
-	records := svc.agentArchives.snapshot.Load()
-	if records == nil {
-		return out
-	}
-	for _, rec := range *records {
-		if rec.Session.MachineID == machine {
-			out[rec.Session.SessionID] = rec.ChangedAt
-		}
-	}
-	return out
 }
 
 // inboxAgentPrompt is the AI twin's first message for an item (prompts/inbox/agent.md).
@@ -121,6 +104,9 @@ func (s *Service) waitWorkEvents() { s.work.eventWrites.Wait() }
 // withKnowledge gives s, a Service a test built as a literal, the knowledge component and the Inbox's book New gives
 // every Service, with no knowledge base: a literal's knowledge field is nil.
 func withKnowledge(s *Service) *Service {
+	if s.relays == nil {
+		s.relays = relay.New(relayHosts(s), &s.sendFanout.Woken, nil, nil)
+	}
 	s.inbox.assemble(inboxHost{s})
 	s.knowledge = newKnowledge(s, nil)
 	return s

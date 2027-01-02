@@ -1,5 +1,27 @@
 # Lessons: extension settings lifecycle
 
+- A strict version-2 history decoder rejects new nonzero source settings (#52860).
+  Probe the optional capability before sharing the field, isolate the affected
+  source with an update hint, and retain the default wire shape for older programs.
+  Discard an entire corrupt quiet interval; a repaired zero start can manufacture
+  a persistent quiet wait. Display corruption in one source must not stop another.
+
+- A window-only history fixture needs an explicit clock and retention horizon
+  (#52860). Otherwise empty calendar years legitimately add start probes and
+  backward fallback calls, invalidating exact query-count assertions. Pin the
+  fixture inputs, keep those assertions, and retain separate year-fallback tests.
+
+- History status crosses the host/program boundary before the program can repair
+  it (#52860). Normalize known timestamp fields on the host read path as well as
+  in the program's decoder, preserve counters and unknown fields, and log only
+  repair counts. Exercise the installed program against a malformed persisted
+  status file; a fixture-only decoder test misses host-side validation failures.
+- A retired Manager registration cannot tell a test whether the standalone extension is available (#52382).
+  Run the real program for connector tests and register its old slot only on the test Manager that needs it.
+  Run the Assistant archive tests with the same fixture. Schedule both trim checks from connector metadata.
+
+- An uninstall receipt is not proof of legacy data ownership (#51181). A disabled stop shell must not inherit the compiled built-in's owner bit; a default-on Mail successor's verified true bit survives another uninstall, while default-off slots keep their rowless uninstall contract. Test these through Registry and PostgreSQL, including global mail visibility, same-process reinstall and secret writes.
+
 - A historical package can match its signed checksum and still report the wrong version
   at initialization (#51114). Exercise the published package selected by the released Hub.
   A source build with an overlaid manifest only tests the code being built today.
@@ -362,6 +384,14 @@
   Put an unrelated cell inside an XML extension between a real error and the next implicit address.
   Verify that both error locations survive and that a text lookalike adds no warning.
 
+- Two different hours can both start at 01:00 when clocks go back (#53241).
+  Group records by the actual start instant and include the offset. Check the
+  same records before and after compaction, including a half-hour clock change.
+
+- Identical usage totals can cover one recorded date or a whole week (#52825).
+  Track matching dates in both periods after filtering. Test a day with requests
+  and zero tokens alongside a day with no matching records.
+
 - The largest daily total can belong to a different model than the leader
   over several dates (#51338). Aggregate all matching records before ranking.
   Test both endpoints with larger counts just outside the requested dates.
@@ -378,6 +408,10 @@
 - A stable sort can hide a tie when the user asks for a short ranking
   (#49987). Count the omitted entries tied with the last visible row before
   truncating. Test both a shared lead and a tie below a unique leader.
+
+- A change ranking keeps only the requested rows as it reads groups in
+  arbitrary order (#51798). Count a displaced row if it still ties with
+  the last row. Clear the count when a larger change moves the cutoff.
 
 - A rolling seven-day leader can have no usage since Monday's budget reset
   (#49235). Share the start of the week with the budget and check the total
@@ -835,6 +869,10 @@ checks the retired reply against the archive fence.
 - Call `pass()` before anything a stranger can slow down (#16848). The owner's messages and a guest's message share one intake, so the guest path releases the next message before it reads settings, parses content, checks the mention or starts a conversation. Anything that waits on the network or the store happens after that, or one slow stranger stalls the owner's chat.
 
 ## Delivery after an ambiguous reply
+
+An older Hub may ignore `session_id` and return a page of sessions (#52092). For WhatsApp stops, check that
+exactly one row matches both IDs before interrupting. Page totals and a retained `updated_at` say nothing
+about whether the turn ended. Keep the retry pending until the Hub confirms the outcome.
 
 An alert replacement ID is not a receipt. Record installation-scoped acceptance before dispatch, and commit an
 appointment call with its receipt after locking the current personal to-do and rechecking the runtime (#30447).

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -68,7 +69,7 @@ func TestAgentFiltersLeaveClaudeRunsOut(t *testing.T) {
 		t.Fatalf("without filters the newest 80 are listed and the platform's runs push the user's out: %d, mine %v", len(got), got[mine])
 	}
 	n.listPolicy.SetFilters(platformFilters)
-	forgetOfflineScan()
+	sessionlist.ForgetOfflineScan()
 	got := listed()
 	for _, id := range []string{mine, mineAboutBot, mineAdded} {
 		if !got[id] {
@@ -79,7 +80,7 @@ func TestAgentFiltersLeaveClaudeRunsOut(t *testing.T) {
 		t.Errorf("only the user's own three are listed, got %d: %v", len(got), got)
 	}
 	n.listPolicy.SetFilters([]proto.AgentFilter{})
-	forgetOfflineScan()
+	sessionlist.ForgetOfflineScan()
 	if got := listed(); len(got) != 80 {
 		t.Fatalf("filters dropped: all listed again, got %d", len(got))
 	}
@@ -119,12 +120,12 @@ func TestAgentFiltersLeaveCodexRunsOut(t *testing.T) {
 		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if id := n.registerCodex(home, c.id, p); strings.HasSuffix(c.id, "b4") {
+		if id := n.codexPool.Register(home, c.id, p); strings.HasSuffix(c.id, "b4") {
 			n.setKept([]string{id}) // the session id, not the thread's
 		}
 	}
 	n.listPolicy.SetFilters(platformFilters)
-	forgetOfflineScan()
+	sessionlist.ForgetOfflineScan()
 	listed := map[string]bool{}
 	for _, s := range n.codexSessions(map[string]bool{}) {
 		listed[s.SourceThreadID] = true

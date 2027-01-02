@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -91,7 +92,7 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 	}
 	plansDue := stuckToo || s.directions().PlansDue() // a plan waits rarely: the loop's, or right after task_plan made one
 	cleanGen, clean := b.gate.CleanAt(leads)
-	tasks, todoGen, skipped := s.todos.leaderTasks(leads, stuckToo, from, clean && !plansDue, cleanGen)
+	tasks, todoGen, skipped := s.book().LeaderTasks(leads, stuckToo, from, clean && !plansDue, cleanGen)
 	if skipped {
 		return
 	}
@@ -103,7 +104,7 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		b.gate.Mark(todoGen, leads)
 		return
 	}
-	slices.SortFunc(tasks, func(a, b Todo) int { return a.CreatedAt.Compare(b.CreatedAt) })
+	slices.SortFunc(tasks, func(a, b todobook.Todo) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	var reached map[string]bool
 	var projByID map[string]todoTriage
 	l := s.lang(ctx)
@@ -121,7 +122,7 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 				listed[i].Ask = &a
 			}
 			if t.DoneAt == nil || t.StartError != "" {
-				linked := hasParkInteractionLink(t.Supervision)
+				linked := todobook.HasParkInteractionLink(t.Supervision)
 				for _, a := range t.Agents {
 					if a.ReleasedAt != nil && !linked || a.DismissedAt != nil {
 						continue
@@ -145,7 +146,7 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 			applyTodoProjectionSettings(&f, cfg)
 			if listed[i].DoneAt == nil || listed[i].StartError != "" {
 				f.Unreached = !reached[listed[i].ID]
-				linked := hasParkInteractionLink(listed[i].Supervision)
+				linked := todobook.HasParkInteractionLink(listed[i].Supervision)
 				for _, a := range listed[i].Agents {
 					if a.ReleasedAt != nil && !linked || a.DismissedAt != nil {
 						continue
@@ -162,7 +163,7 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		}
 	}
 
-	taskOf, planOf := make(map[string]Todo, len(tasks)), make(map[string]leaderPlan, len(plans))
+	taskOf, planOf := make(map[string]todobook.Todo, len(tasks)), make(map[string]leaderPlan, len(plans))
 	found := make([]directionowner.LeaderReport, 0, len(tasks)+len(plans))
 	for _, t := range tasks {
 		taskOf[t.ID] = t
@@ -195,7 +196,7 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		return
 	}
 	out := make([]assistantwire.LeaderReportEvent, 0, len(news))
-	var stuckSigs []superviseSignal // the main conversation's one line for each (sigLeaderStuck)
+	var stuckSigs []supervisequeue.Signal // the main conversation's one line for each (supervisequeue.SigLeaderStuck)
 	for _, r := range news {
 		if p, ok := planOf[r.Plan()]; ok {
 			out = append(out, leaderPlanReport(l, r, p))
@@ -210,7 +211,7 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		out = append(out, assistantwire.LeaderReportEvent{ID: directionidle.ReportID(r.Key()), Leader: lead, Kind: r.Kind(), Todo: t.ID,
 			Text: clip(text, assistantwire.LeaderReportTextMost), Link: t.PRURL, At: r.At().UTC()})
 		if r.Kind() == assistantwire.LeaderStuck {
-			stuckSigs = append(stuckSigs, superviseSignal{To: cfg.Main, RaisedBy: lead, SpaceSlug: spaces[lead], Todo: t.ID, Kind: sigLeaderStuck, Key: r.Key(), Detail: text})
+			stuckSigs = append(stuckSigs, supervisequeue.Signal{To: cfg.Main, RaisedBy: lead, SpaceSlug: spaces[lead], Todo: t.ID, Kind: supervisequeue.SigLeaderStuck, Key: r.Key(), Detail: text})
 		}
 	}
 	var private directionidle.LazyLookup // so is a direction's space, read from its conversation (#34853)
@@ -231,13 +232,13 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		if r.Plan != "" && r.Level == assistantwire.LevelP0 {
 			r.Level = assistantwire.LevelP1 // a plan waiting for Start is P1, as its own push (tasks_plan.go)
 		}
-		s.todoQueue(todoNotice{assistantwire.EventLeaderReport, r})
+		s.tevents.Queue(assistantwire.EventLeaderReport, r)
 	}
 	if len(stuckSigs) > 0 {
 		names := s.leaderNames(ctx, leads) // outside the book's lock: it reads the titles and the knowledge base
 		for i := range stuckSigs {
 			// a direction's name is its conversation's title (leaderNames hides a space seat's only)
-			stuckSigs[i].Detail = directionidle.MaskStuckDetail(names[stuckSigs[i].RaisedBy], oneLine(stuckSigs[i].Detail), isPrivate(stuckSigs[i].RaisedBy), func() string { return s.privateSpaceName(ctx) }, sigLeaderStuck, clip)
+			stuckSigs[i].Detail = directionidle.MaskStuckDetail(names[stuckSigs[i].RaisedBy], oneLine(stuckSigs[i].Detail), isPrivate(stuckSigs[i].RaisedBy), func() string { return s.privateSpaceName(ctx) }, supervisequeue.SigLeaderStuck, clip)
 		}
 		go func() { // not under the book's lock
 			for _, g := range stuckSigs {
@@ -290,13 +291,13 @@ func (s *Service) openPlans(ctx context.Context, conversation string, since time
 // leader.report kind stuck and the direction tree's stuck both read it.
 // A to-do no agent has worked on yet (notStarted) is stuck only in Waiting on you: elsewhere it has not started, it is
 // not stopped (#5846).
-func taskStuck(t Todo, tr todoTriage, reached bool, now time.Time) bool {
+func taskStuck(t todobook.Todo, tr todoTriage, reached bool, now time.Time) bool {
 	if notStarted(t) && tr.Section != triageWaiting {
 		return false
 	}
 	if t.Supervision != nil && t.Supervision.StateOf(t) == todobook.ReviewUserCheck {
 		// The supervisor accepted and handed the final check to the owner: this wait is the owner's, not stalled work
-		// a leader report or sigLeaderStuck should nag about.
+		// a leader report or supervisequeue.SigLeaderStuck should nag about.
 		return false
 	}
 	if t.Supervision != nil && t.Supervision.StateOf(t) == todobook.ReviewParked {
@@ -314,7 +315,7 @@ func taskStuck(t Todo, tr todoTriage, reached bool, now time.Time) bool {
 
 // leaderTaskStuckAfter reuses the task's existing estimate and the supervision silence rule.
 // Tasks without supervision or an estimate use the same two-hour minimum.
-func leaderTaskStuckAfter(t Todo) time.Duration {
+func leaderTaskStuckAfter(t todobook.Todo) time.Duration {
 	expect := 0
 	if t.Supervision != nil {
 		expect = t.Supervision.ExpectMinutes
@@ -327,13 +328,13 @@ func leaderTaskStuckAfter(t Todo) time.Duration {
 // and has not handed out, a Lark topic's to-do, a to-do the user made. The direction tree shows it as planned, and it
 // is stuck only while it waits on the owner (taskStuck). A concern waits for the main conversation's answer
 // (concerns.go) and keeps the rules it had.
-func notStarted(t Todo) bool {
+func notStarted(t todobook.Todo) bool {
 	return len(t.Agents) == 0 && t.Responsible == nil && !t.IsConcern()
 }
 
 // agentSessionLists are the session lists, by machine, of the machines the tasks' active agents are on, each asked
 // once; reached says, by to-do id, whether every machine its agents are on answered.
-func (s *Service) agentSessionLists(ctx context.Context, tasks []Todo) (map[string][]proto.Session, map[string]bool) {
+func (s *Service) agentSessionLists(ctx context.Context, tasks []todobook.Todo) (map[string][]proto.Session, map[string]bool) {
 	lists := map[string][]proto.Session{}
 	failed := map[string]bool{}
 	reached := map[string]bool{}
@@ -371,7 +372,7 @@ func leaderPlanReport(l i18n.Lang, r directionowner.LeaderReport, p leaderPlan) 
 
 // leaderReportText is a report's line in the owner's language: the task, and why (the review's note for a decision;
 // where it is stuck).
-func leaderReportText(l i18n.Lang, kind string, t Todo, note, section string) string {
+func leaderReportText(l i18n.Lang, kind string, t todobook.Todo, note, section string) string {
 	task := clip(oneLine(t.Title), 120)
 	switch kind {
 	case assistantwire.LeaderReached:
@@ -447,6 +448,6 @@ func (h *directionIdleHost) Seat(ctx context.Context, lead string) (string, stri
 }
 
 func (h *directionIdleHost) Raise(lead, space, key, detail string) {
-	h.s.signal(superviseSignal{To: h.s.settings(context.Background()).Main, RaisedBy: lead,
-		SpaceSlug: space, Kind: sigDirectionIdle, Key: key, Detail: detail})
+	h.s.signal(supervisequeue.Signal{To: h.s.settings(context.Background()).Main, RaisedBy: lead,
+		SpaceSlug: space, Kind: supervisequeue.SigDirectionIdle, Key: key, Detail: detail})
 }

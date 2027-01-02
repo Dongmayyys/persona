@@ -50,8 +50,10 @@ type Curator struct {
 	Cfg   Config
 	Loc   *time.Location
 	Lang  string
-	Now   func() time.Time
-	Logf  func(format string, args ...any)
+	// HubBuild is the platform build reported at initialization; it binds raw-read checkpoints to platform behavior.
+	HubBuild string
+	Now      func() time.Time
+	Logf     func(format string, args ...any)
 	// Extension is the extension id, for the source written into timelines.
 	Extension string
 	// Live is what pages read without the store's lock: the run's progress and the last snapshot (nil: none).
@@ -1686,11 +1688,18 @@ func (c *Curator) unitWithResolutions(ctx context.Context, kind string, e wire.K
 		}
 		return u, len(u.Lines) > 0, nil
 	}
-	if kind == "chats" && strings.HasPrefix(e.ID, convsrc.Prefix) && u.Meta.Space == "" {
-		if sp := conversationSpace(c.Src, e.ID); sp != "" {
-			u.Meta.Space = sp
-		} else if sp := convsrc.InferSpace(e.ID, u.Meta.Name); sp != "" {
-			u.Meta.Space = sp
+	if kind == "chats" && strings.HasPrefix(e.ID, convsrc.Prefix) {
+		if u.Meta.Space == "" {
+			if sp := conversationSpace(c.Src, e.ID); sp != "" {
+				u.Meta.Space = sp
+			} else if sp := convsrc.InferSpace(e.ID, u.Meta.Name); sp != "" {
+				u.Meta.Space = sp
+			}
+		}
+		if u.Meta.Space != "" && u.Meta.SpaceDomain == "" {
+			if dom := conversationSpaceDomain(c.Src, e.ID); dom != "" {
+				u.Meta.SpaceDomain = dom
+			}
 		}
 	}
 	chat := e.ID
@@ -3043,6 +3052,26 @@ func conversationSpace(src kbsrc.Source, chatID string) string {
 		if sl, ok := cur.(interface{ SpaceOf(string) string }); ok {
 			if sp := strings.TrimSpace(sl.SpaceOf(chatID)); sp != "" {
 				return sp
+			}
+		}
+		switch w := cur.(type) {
+		case *srcs.Source:
+			cur = w.Source
+		case *kbsrc.DryRun:
+			cur = w.Source
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+func conversationSpaceDomain(src kbsrc.Source, chatID string) string {
+	cur := src
+	for i := 0; i < 8 && cur != nil; i++ {
+		if sl, ok := cur.(interface{ SpaceDomainOf(string) string }); ok {
+			if dom := strings.TrimSpace(sl.SpaceDomainOf(chatID)); dom != "" {
+				return dom
 			}
 		}
 		switch w := cur.(type) {

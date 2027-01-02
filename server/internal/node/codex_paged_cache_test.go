@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -124,9 +125,9 @@ func TestSessionListInMixedSessionsConstantTraexLookups(t *testing.T) {
 	const rounds = 3
 
 	n, _, home := herdrNode(t)
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	n.configureCodex(proto.CodexConfig{})
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	n.codexPool.Configure(proto.CodexConfig{})
 
 	traexHome := n.traexHome()
 	if err := os.MkdirAll(traexHome, 0o700); err != nil {
@@ -189,7 +190,7 @@ func TestSessionListInMixedSessionsConstantTraexLookups(t *testing.T) {
 
 	for range rounds {
 		pass := newListRound()
-		rows := n.sessionListIn(context.Background(), false, pass)
+		rows := n.BuildRows(context.Background(), false, pass)
 		if len(rows) < nSessions {
 			t.Fatalf("sessionListIn returned %d rows, want at least the %d agents", len(rows), nSessions)
 		}
@@ -247,7 +248,7 @@ func TestTraexThreadInReusesPassSnapshot(t *testing.T) {
 func BenchmarkFindOwnTranscriptPathMixed500(b *testing.B) {
 	const nSessions = 500
 	n, home := testNode(b)
-	n.codices = newCodexRegistry()
+	resetCodexPool(n)
 	claudeDir := filepath.Join(home, ".claude", "projects", "work")
 	agyDir := filepath.Join(home, "agy-brain")
 	if err := os.MkdirAll(claudeDir, 0o700); err != nil {
@@ -258,7 +259,7 @@ func BenchmarkFindOwnTranscriptPathMixed500(b *testing.B) {
 	}
 	ids := make([]string, nSessions)
 	pass := newListRound()
-	pass.agentKinds = map[string]string{} // populated as sessionListIn does
+
 	for i := range nSessions {
 		id := fmt.Sprintf("0e000000-0000-4000-8000-%012x", i+1)
 		ids[i] = id
@@ -278,12 +279,12 @@ func BenchmarkFindOwnTranscriptPathMixed500(b *testing.B) {
 		}
 		seedLiveAgent(n, id, host.Agent{Agent: kind})
 		n.localTranscripts.Paths().SetNow(id, transcript)
-		pass.agentKinds[id] = kind
+		pass.round().NoteAgent(id, kind)
 	}
 	b.ResetTimer()
 	for range b.N {
 		for _, id := range ids {
-			if p := n.findOwnTranscriptPath(id, pass); p == "" {
+			if p := n.paths().Find(id, pass); p == "" {
 				b.Fatal("empty transcript path")
 			}
 		}

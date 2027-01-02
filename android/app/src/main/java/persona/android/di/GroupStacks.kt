@@ -14,6 +14,7 @@ import persona.core.data.AgentBotsRepository
 import persona.core.data.BotChatsRepository
 import persona.core.data.ChatDataRepositories
 import persona.core.data.CountsViewRepository
+import persona.core.data.ProjectionAdapters
 import persona.core.data.ScopedHubData
 import persona.core.data.SidebarNavigationRepository
 import persona.core.hub.*
@@ -52,7 +53,11 @@ class GroupStack internal constructor(
     /** [terminal] in the merged lists' ids. */
     internal val mergedTerminal: TerminalTransport by lazy { terminal.inGroup(names) }
     internal val files: SessionFiles by lazy { HubSessionFiles(connection).inGroup(names) }
-    internal val actions: ChatActions by lazy { HttpChatActions(connection).inGroup(names) }
+    internal val actions: ChatActions by lazy {
+        val http = HttpChatActions(connection)
+        val actions = if (ProjectionAdapters.enabled) ProjectionAdapters.sessionActions(http, connection) else http
+        actions.inGroup(names)
+    }
     internal val skillCatalog: SkillCatalogApi by lazy { HttpSkillCatalogApi(connection) { current }.inGroup(names) }
     /** Successful manager snapshots follow this pairing across refreshed HTTP routes. */
     internal val metricSnapshots = HttpMachineMetricsApi.Cache()
@@ -180,6 +185,7 @@ class GroupStacks @Inject constructor(
         app.scope.launch { val _ = runCatching { stack.repositories.close() } }
         // Its forwarded ports' listeners, or the next pairing cannot bind the same numbers (#3483).
         (stack.plainBindings.ports as? AutoCloseable)?.let { ports -> runCatching { ports.close() } }
+        stack.plainBindings.peopleLookup?.reset()
     }
 
     /** The open group a merged-list machine id belongs to. */

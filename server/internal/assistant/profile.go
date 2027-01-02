@@ -7,6 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"path"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
@@ -50,13 +58,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/visualevidence"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/recordingwire"
-	"net/http"
-	"path"
-	"slices"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/admissionapi"
@@ -131,7 +132,7 @@ func (s *Service) assistantRel() string {
 func (s *Service) modelSettings(ctx context.Context) models.SettingsView {
 	v := s.settings(ctx)
 	return models.NewSettingsView(v.MachineID, v.Main, v.mainRouteMachine(), v.Launcher, v.Permissions.DefaultMode(), v.Fallbacks.SavedLaunchers(), v.Features.On(featurechannel.FeatureCollaborationRoles())).
-		WithPermissionTier(v.Permissions.SavedTier(), v.Permissions.Tier()).
+		WithPermissionTier(v.Permissions.SavedTier(), v.Permissions.Tier()).WithPermissionState(v.Permissions.State(v.ParkWatchAutoApprove)).
 		WithMainCompactWindow(v.MainCompact.Window()).
 		WithCompactTracked(func(machine, sid string) bool {
 			return s.compactRole(ctx, v, machine, sid) != "" || s.supervisionRoleOf(ctx, sid).IsLeader()
@@ -1042,9 +1043,6 @@ func (s *Service) MigrateRoutineRelayPushQuiet(ctx context.Context) {
 		func(v *Settings, quiet bool) { v.RoutineRelayPushQuiet = new(quiet) }, errAssistantSettingsUnread, s.logf)
 }
 
-// kbTopicsNow is kbTopics for the knowledge base loop: topic curation is always on.
-func (s *Service) kbTopicsNow() bool { return true }
-
 // launcherNow is the launcher new conversations start with: Model configuration › Main chat's, else the assistant's own.
 func (s *Service) launcherNow(ctx context.Context) string {
 	if rec, err := s.models().ModelRecord(ctx, "assistant"); err == nil && rec.Binding.Provider != "" {
@@ -1152,7 +1150,7 @@ func (s *Service) settingsChanged(ctx context.Context) {
 	s.ProfileChanged(ctx)
 	s.syncAgyIdleCompactionToNodes(ctx)
 	s.revalidateFailedStartDeferrals(ctx)
-	s.todos.workCache.Invalidate() // the Can wait SLA may have changed how long held decisions stay held (#39237)
+	s.book().InvalidateWork() // the Can wait SLA may have changed how long held decisions stay held (#39237)
 	s.syncInboxMainHandoff(ctx)
 	s.ruleCardsChanged(ctx) // pending cards lose their suggested rule once the owner switches suggestions off
 	s.fleetLive().LiveChanged(false)
@@ -1218,15 +1216,14 @@ type assistantView struct {
 
 	AutoFreshSegment *assistantwire.AutoFreshSegmentSettings `json:"auto_fresh_segment,omitempty"`
 	// StartRequestedTasks is in effect, like MainTasksQuiet.
-	StartRequestedTasks             bool     `json:"start_requested_tasks"`
-	HerdrTerminalReclaim            bool     `json:"herdr_terminal_reclaim"`
-	HerdrTerminalGraceMinutes       int      `json:"herdr_terminal_grace_minutes"`
-	TaskWorkspacePreference         string   `json:"task_workspace_preference"`
-	AgentReplyWakeDefault           string   `json:"agent_reply_wake_default"`
-	ReadonlyMode                    string   `json:"readonly_mode"`
-	ExtensionInstructionsMode       string   `json:"extension_instructions_mode"`
-	PermissionTier                  string   `json:"permission_tier"`
-	PermissionTierExplicit          bool     `json:"permission_tier_explicit,omitempty"`
+	StartRequestedTasks       bool   `json:"start_requested_tasks"`
+	HerdrTerminalReclaim      bool   `json:"herdr_terminal_reclaim"`
+	HerdrTerminalGraceMinutes int    `json:"herdr_terminal_grace_minutes"`
+	TaskWorkspacePreference   string `json:"task_workspace_preference"`
+	AgentReplyWakeDefault     string `json:"agent_reply_wake_default"`
+	ExtensionInstructionsMode string `json:"extension_instructions_mode"`
+	PermissionTier            string `json:"permission_tier"`
+	assistantwire.PermissionStateView
 	PermissionTiers                 []string `json:"permission_tiers,omitempty"`
 	OrchestrationPolicy             string   `json:"orchestration_policy"`
 	OrchestrationPolicyNotice       string   `json:"orchestration_policy_notice,omitempty"` // model_led_retired: model_led was moved to guided
@@ -1473,7 +1470,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ApprovalMirrorMain:            quietOn(v.ApprovalMirrorMain),
 		ApprovalInlinePreview:         quietOn(v.ApprovalInlinePreview),
 		ApprovalInlinePreviewMaxChars: proto.ApprovalInlinePreviewMaxChars(v.ApprovalInlinePreviewMaxChars),
-		ApprovalMirrorTools:           approvalMirrorToolNames(v),
+		ApprovalMirrorTools:           settings.MirrorToolNames(s.settings(ctx).ApprovalMirrorTools),
 		StartRequestedTasks:           quietOn(v.StartRequestedTasks), RecordingDays: recordingAudioDaysOf(v), RecordingAudioDays: recordingAudioDaysOf(v),
 		HerdrTerminalReclaim:      v.Closing.Reclaims(),
 		HerdrTerminalGraceMinutes: v.Closing.GraceMinutes(),
@@ -1497,10 +1494,9 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		WorkspaceCleanupRetention:       retention,
 		WorkspaceReclaimOnPRMerged:      reclaimOnPRMerged,
 		WorkspaceReclaimOnArchive:       reclaimOnArchive,
-		ReadonlyMode:                    v.Permissions.Readonly(),
 		ExtensionInstructionsMode:       v.Instructions.Mode(),
 		PermissionTier:                  v.Permissions.Tier(),
-		PermissionTierExplicit:          v.Permissions.SavedTier() != "",
+		PermissionStateView:             v.Permissions.StateView(s.lang(ctx), v.ParkWatchAutoApprove),
 		PermissionTiers:                 dispatchcap.PermissionTierStrings(),
 		OrchestrationPolicy:             v.Permissions.Policy(),
 		OrchestrationPolicyNotice:       s.modelLedRetiredNotice(),
@@ -1608,7 +1604,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ParkWatchAutoApprove:            parkWatchAutoApproveOn(v),
 		View:                            watchstall.Projection(v.WatchStall),
 		UrgentRelay:                     v.UrgentRelay,
-		RelayMaxHops:                    v.relayHopLimit(),
+		RelayMaxHops:                    autonomy.EffectiveRelayMaxHops(v.Permissions.SavedPolicy(), v.RelayMaxHops),
 		RelayQueueAlertMinutes:          relaypriority.AlertMinutesOf(v.RelayQueueAlertMinutes),
 		RelayNoInterruptOwnerTurn:       relaypriority.BoolPtrOn(v.RelayNoInterruptOwnerTurn),
 		AutoSupervisionMessages:         autoSupervisionOf(v),
@@ -1747,7 +1743,7 @@ func (s *Service) preserveOfflineConversations(ctx context.Context, v Settings, 
 		},
 		convtags.RowTags,
 	).WithOfflineMetadata(
-		s.titleOf, s.titleMachine, s.physicalAliases, models.FillRequestedModel, models.ReconcileFoldedEffort,
+		s.titleOf, s.titleMachine, s.PhysicalAliases, models.FillRequestedModel, models.ReconcileFoldedEffort,
 	).WithOfflineDedupe(func(rows []proto.Session) []proto.Session { return s.dedupeAssistantConversations(v, rows) })
 	return sidebar.PreserveOffline(ctx, machineFilter, v.MachineID, v.Main, v.BackgroundSupervisor, v.normalizedPins(), existing, host)
 }
@@ -1880,7 +1876,7 @@ func (s *Service) profileRoutes() {
 	}))
 }
 
-// warm gets a process ready (node assistant.warm) for the launcher on the assistant's machine; "" is what the main
+// warm gets a process ready (node assistant.Warm) for the launcher on the assistant's machine; "" is what the main
 // conversation's next message runs on: its pick (model_pick.go) on the main conversation's machine, else the one new
 // conversations start with.
 func (s *Service) warm(launcher string) {

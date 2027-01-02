@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
@@ -103,7 +104,7 @@ var followupRecheck = deployRecheck
 const followupStaleAfter = 24 * time.Hour
 
 // deliveryPRsForFollowup returns the still-open delivery PRs that may change after closure.
-func deliveryPRsForFollowup(t Todo, delivery []string) []string {
+func deliveryPRsForFollowup(t todobook.Todo, delivery []string) []string {
 	out := make([]string, 0, len(delivery))
 	seen := map[string]bool{}
 	add := func(u string) {
@@ -153,7 +154,7 @@ func (s *Service) initialFollowupWatchState(ctx context.Context, prURL string) (
 
 // createPRFollowups records the task's closure time and initial watch status so the first sweep can date any terminal
 // events it finds and unwatched subscriptions are recorded durably from closure.
-func (s *Service) createPRFollowups(ctx context.Context, t Todo) {
+func (s *Service) createPRFollowups(ctx context.Context, t todobook.Todo) {
 	st := s.prFollowupDB()
 	if st == nil || t.DoneAt == nil {
 		return
@@ -213,7 +214,7 @@ func newPRFollowupDeliveryFilter(s *Service) *prFollowupDeliveryFilter {
 }
 
 func (f *prFollowupDeliveryFilter) allows(ctx context.Context, sub repository.PRFollowup) (bool, error) {
-	t, ok := f.service.todoNow(sub.TodoID)
+	t, ok := f.service.book().Now(sub.TodoID)
 	if !ok {
 		return true, nil
 	}
@@ -383,7 +384,7 @@ func (s *Service) applyFollowupObservation(ctx context.Context, st prFollowupSto
 		status.ChangesRequestedAt != nil && sub.NotifiedReviewHead != status.HeadOID &&
 		!status.ChangesRequestedAt.After(observedAt)
 
-	t, hasTodo := s.todoNow(sub.TodoID)
+	t, hasTodo := s.book().Now(sub.TodoID)
 	title := sub.TodoID
 	supervisor := sub.Supervisor
 	if hasTodo {
@@ -437,8 +438,8 @@ func (s *Service) keepPRFollowup(ctx context.Context, sub repository.PRFollowup,
 		ID: sub.TodoID, Title: title, PRURL: sub.PRURL, Event: event,
 		Language: answerLanguage(s.hello(ctx).Locale),
 	})
-	_, kept := s.keepRelayLater(supervisor, relayMsg{
-		From: sub.TodoID, FromTitle: title, Tool: prFollowupTool, Text: text, At: time.Now().UTC(),
+	_, kept := s.keepRelayLater(supervisor, relay.Message{
+		From: sub.TodoID, FromTitle: title, Tool: relay.PrFollowupTool, Text: text, At: time.Now().UTC(),
 		OnceID: sub.ID + ":" + event + ":" + head,
 	})
 	return kept

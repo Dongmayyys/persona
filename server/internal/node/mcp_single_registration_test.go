@@ -1,8 +1,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
-
 	"context"
 	"encoding/json"
 	"os"
@@ -13,13 +11,16 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 func (n *Node) claudeAssistantMCPAndTools(id, cwd string) []string {
-	flags, _ := n.claudeAssistantMCPFlags(id, cwd, "", n.assistantOrigin(id) == originInbox, n.preparedMCPMounts(cwd), false)
+	flags, _ := n.claudeAssistantMCPFlags(id, cwd, "", n.assistantOrigin(id) == originInbox, n.processes.MCPMounts(cwd), false)
 	return flags
 }
 
@@ -129,13 +130,13 @@ func TestSingleNamespaceKeepsOffLauncherDetection(t *testing.T) {
 	}
 
 	scannedClaude(t, n, home, 4242, sidA, claude.ProcEnv{Cmd: true, MCPConfig: n.agentMCPConfig()})
-	if n.offLauncher(sidA) {
+	if n.OffLauncher(sidA) {
 		t.Fatal("a claude carrying Persona's shared mcp.json path must be on its launcher with the single namespace")
 	}
 
 	// Replace the scan with the same pid seen on a bare resume (the helper overwrites that pid's session record).
 	scannedClaude(t, n, home, 4242, sidA, claude.ProcEnv{Cmd: true})
-	if !n.offLauncher(sidA) {
+	if !n.OffLauncher(sidA) {
 		t.Fatal("a bare claude resume without Persona's --mcp-config must still be detected off its launcher")
 	}
 }
@@ -224,7 +225,7 @@ func TestHerdrResumeCommandUsesSingleMCPRegistration(t *testing.T) {
 	n.dir = filepath.Join(home, ".persona")
 	n.bin = filepath.Join(home, "personad")
 
-	argv, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude"}, sidA)
+	argv, ok := n.claudeResumeArgv(termherdr.Launch{Launcher: "claude"}, sidA)
 	if !ok {
 		t.Fatal("claudeResumeArgv refused the resume command")
 	}
@@ -242,4 +243,15 @@ func TestHerdrResumeCommandUsesSingleMCPRegistration(t *testing.T) {
 			t.Errorf("resume command must not carry legacy namespace rules:\n%s", cmd)
 		}
 	}
+}
+
+func writeFakeMCPBin(t *testing.T, dir, name, helpOut string) string {
+	t.Helper()
+	return fakeexe.Write(t, filepath.Join(dir, name), "#!/bin/sh\necho "+shellQuote(helpOut)+"\n")
+}
+
+func exampleMCP() proto.AssistantMCPServer {
+	return proto.AssistantMCPServer{Plugin: "example", ID: "example", Command: "example-agent", Env: "PERSONA_EXAMPLE_AGENT",
+		Args: []string{"mcp-server", "--control"}, Requires: []string{"mcp-server", "--control"},
+		Allow: []string{"hub_agents", "agent_sessions"}, Deny: []string{"approval_decide", "herdr_prompt"}}
 }

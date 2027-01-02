@@ -15,11 +15,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
 	"github.com/nwverse/persona/server/internal/hub/reviewshares"
 	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewsections"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -200,7 +200,7 @@ func (h *Hub) isMainOn(machine, session string) bool { return h.mainOf(machine, 
 // defaultAssistantMachine is where the hub would run the assistant: the hub's own machine, else the first one; never a
 // computer waiting to be confirmed (machine_trust.go). The manager's manager.json assistant.machine goes over it.
 func (h *Hub) defaultAssistantMachine() string {
-	machines := slices.DeleteFunc(h.machinesNow(), func(m *Machine) bool { return h.machineUntrusted(m.cfg.ID) })
+	machines := slices.DeleteFunc(h.reg().MachinesNow(), func(m *Machine) bool { return h.trust.Untrusted(m.cfg.ID) })
 	for _, m := range machines {
 		if m.cfg.Kind == "local" {
 			return m.cfg.ID
@@ -398,10 +398,10 @@ func (h *Hub) assistantAppCall(ctx context.Context, from string, p assistantwire
 		out = h.forwardSettingsCopyTarget(ctx, from, req)
 	case assistantwire.AppSettings + " " + assistantwire.SettingsListFiltered:
 		// Return the hub's own settings unfiltered; the manager applies filtering (settingscatalog, #23437).
-		out = assistantwire.SettingsCatalog{Settings: h.selfCatalog()}
+		out = assistantwire.SettingsCatalog{Settings: h.selfSettings().Catalog()}
 	case assistantwire.AppSettings + " " + assistantwire.SettingsList:
-		list := h.selfCatalog()
-		for _, s := range h.managerSettings(ctx, from) { // the mail accounts, the sources' own rules (the caller's)
+		list := h.selfSettings().Catalog()
+		for _, s := range (settingsHost{h}).ManagerSettings(ctx, from) { // the mail accounts, the sources' own rules (the caller's)
 			list = append(list, assistantwire.Setting{Key: s.Key, Title: s.Title, About: s.About, Value: s.Value, Actions: s.Actions})
 		}
 		out = assistantwire.SettingsCatalog{Settings: list}
@@ -481,7 +481,7 @@ func (h *Hub) assistantReviewsList(ctx context.Context, from string, req assista
 		return assistantwire.ReviewsListResult{}, noDevice(sourceMachine)
 	}
 	allowed, excluded, restrict := h.reviewMachineScope(ctx, from)
-	snaps, err := store.ListReviewSnapshotsScoped(ctx, sourceMachine, sourceSession, db.ReviewSnapshotListScope{
+	snaps, err := store.ListReviewSnapshotsScoped(ctx, sourceMachine, sourceSession, reviewstore.ReviewSnapshotListScope{
 		AllowedMachines:   allowed,
 		ExcludedMachines:  excluded,
 		RestrictToAllowed: restrict,
@@ -518,7 +518,7 @@ func (h *Hub) assistantReviewsGet(ctx context.Context, from string, req assistan
 		return assistantwire.ReviewsGetResult{}, err
 	}
 	if !h.reviewOwnedBy(ctx, from, snap.SourceMachine) {
-		return assistantwire.ReviewsGetResult{}, db.ErrReviewNotFound
+		return assistantwire.ReviewsGetResult{}, reviewstore.ErrReviewNotFound
 	}
 	now := time.Now().UTC()
 	sectionTitles := reviewsections.Labels(snap.Markdown)

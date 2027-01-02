@@ -5,13 +5,15 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -123,8 +125,8 @@ func TestSideConversationAgentStartOwnedAndSignalledThere(t *testing.T) {
 	if _, err := s.runTool(ctx, "server", "archived-side", "agent_start", startArgs); err != nil {
 		t.Fatal(err)
 	}
-	var archivedTodo Todo
-	for _, td := range s.todosOf(ctx, "*") {
+	var archivedTodo todobook.Todo
+	for _, td := range s.book().ConversationHistory(ctx, "*") {
 		if td.Origin == "archived-side" {
 			archivedTodo = td
 		}
@@ -137,7 +139,7 @@ func TestSideConversationAgentStartOwnedAndSignalledThere(t *testing.T) {
 // TestSideConversationSupervisionRoundPushesUserLevelOnly verifies unified quiet supervision on ordinary conversations:
 // both review and info-level supervision rounds hold finish pushes by default.
 func TestSideConversationSupervisionRoundPushesUserLevelOnly(t *testing.T) {
-	setupFleet := func(t *testing.T) (*fleetTest, Todo) {
+	setupFleet := func(t *testing.T) (*fleetTest, todobook.Todo) {
 		t.Helper()
 		ft := newFleetTestNoStore(t)
 		fastDone(ft)
@@ -179,15 +181,15 @@ func TestSideConversationSupervisionRoundPushesUserLevelOnly(t *testing.T) {
 	t.Run("review supervision round holds pushes by default", func(t *testing.T) {
 		ft, todo := setupFleet(t)
 		ctx := context.Background()
-		v, _, err := ft.s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+		v, _, err := ft.s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 			v.State = todobook.ReviewPending
 			return true
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		g := superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), At: time.Now()}
-		msg := relayMsg{From: superviseTool, FromTitle: "督办", Tool: superviseTool, Text: "Review ready", Signals: encodeDigestSignals([]superviseSignal{g}), At: time.Now()}
+		g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), At: time.Now()}
+		msg := relay.Message{From: relay.SuperviseTool, FromTitle: "督办", Tool: relay.SuperviseTool, Text: "Review ready", Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{g}), At: time.Now()}
 		if err := ft.s.deliverRelay(ctx, "mac", "side1", msg); err != nil {
 			t.Fatal(err)
 		}
@@ -213,8 +215,8 @@ func TestSideConversationSupervisionRoundPushesUserLevelOnly(t *testing.T) {
 	t.Run("info-level signal stays unpushed", func(t *testing.T) {
 		ft, todo := setupFleet(t)
 		ctx := context.Background()
-		g := superviseSignal{Todo: todo.ID, Kind: sigParkedSummary, Key: "2026-11-23|dep", To: "side1", At: time.Now()}
-		msg := relayMsg{From: superviseTool, FromTitle: "督办", Tool: superviseTool, Text: "Daily parked summary", Signals: encodeDigestSignals([]superviseSignal{g}), At: time.Now()}
+		g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigParkedSummary, Key: "2026-11-23|dep", To: "side1", At: time.Now()}
+		msg := relay.Message{From: relay.SuperviseTool, FromTitle: "督办", Tool: relay.SuperviseTool, Text: "Daily parked summary", Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{g}), At: time.Now()}
 		if err := ft.s.deliverRelay(ctx, "mac", "side1", msg); err != nil {
 			t.Fatal(err)
 		}
@@ -253,7 +255,7 @@ func TestMainChatShowsSideTaskWithOriginAndCannotReviewIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	todo := onlyTodo(s)
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewPending
 		return true
 	}); err != nil {
@@ -271,7 +273,7 @@ func TestMainChatShowsSideTaskWithOriginAndCannotReviewIt(t *testing.T) {
 	}
 
 	// SuperviseEntry carries origin conversation id, title, and link.
-	entry, ok := s.digestEntry(ctx, superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: reviewKey(todoNow(s, todo.ID).Supervision)}, "https://hub.example.com")
+	entry, ok := s.digestEntry(ctx, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: reviewKey(todoNow(s, todo.ID).Supervision)}, "https://hub.example.com")
 	if !ok {
 		t.Fatal("digestEntry returned ok=false")
 	}
@@ -324,7 +326,7 @@ func TestGoneOrArchivedSideConversationMovesTaskToMainOnceWithNotice(t *testing.
 				t.Fatal(err)
 			}
 			todo := onlyTodo(s)
-			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 				v.State = todobook.ReviewPending
 				return true
 			}); err != nil {
@@ -433,7 +435,7 @@ func TestExactlyOneConversationReviewsTaskDuringHandover(t *testing.T) {
 			t.Fatal(err)
 		}
 		todo := onlyTodo(s)
-		if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+		if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 			v.State = todobook.ReviewPending
 			return true
 		}); err != nil {

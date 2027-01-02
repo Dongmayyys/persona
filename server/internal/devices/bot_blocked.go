@@ -4,10 +4,9 @@ import (
 	"context"
 	"slices"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/heldstore"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // A bot whose folder a rule of its computer's blocks is handled in the app it runs in alone (#51007, docs/protocol/protocol.md "A
@@ -96,7 +95,7 @@ func (d *Devices) heldEndedByBlock(machine string) (sessions []string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, r := range h.rows[machine] {
-		if r.State == db.HeldFailed && r.Error == reason {
+		if r.State == heldstore.HeldFailed && r.Error == reason {
 			sessions = append(sessions, r.SessionID)
 		}
 	}
@@ -104,7 +103,7 @@ func (d *Devices) heldEndedByBlock(machine string) (sessions []string) {
 }
 
 // refuseBlockedBot refuses a call about such a chat, before anything of it goes to the node or is kept to go later. One about a session that
-// nobody is given as nobody knows whose it is (withholds) is answered as for one that is not there.
+// nobody is given as nobody knows whose it is is answered as for one that is not there (refuseUnknownOwner).
 func (m *Machine) refuseBlockedBot(ctx context.Context, method string, params any) error {
 	if !proto.RefusedForBlockedBot(method) || !m.blocksFolder(ctx, "") {
 		return nil
@@ -112,8 +111,10 @@ func (m *Machine) refuseBlockedBot(ctx context.Context, method string, params an
 	if slices.ContainsFunc(proto.SessionsOfCall(params), func(session string) bool { return m.blockedBotChat(ctx, session) }) {
 		return proto.BotBlockedRefusal(i18n.T(i18n.From(ctx), "rpc-errors.bot_blocked"))
 	}
-	if slices.ContainsFunc(proto.SessionsOfCall(params), func(session string) bool { return m.withholds(ctx, session) }) {
-		return &rpc.Error{Code: proto.CodeNotFound, Message: i18n.T(i18n.From(ctx), "assistant-session_review.no_session")}
+	for _, session := range proto.SessionsOfCall(params) {
+		if err := m.refuseUnknownOwner(ctx, session); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -126,7 +127,7 @@ func (d *Devices) heldBlock(ctx context.Context, m *Machine) {
 	h.mu.Lock()
 	var waiting []heldRow
 	for _, r := range h.rows[machine] {
-		if r.State == db.HeldWaiting && !r.taken() {
+		if r.State == heldstore.HeldWaiting && !r.taken() {
 			waiting = append(waiting, *r)
 		}
 	}
@@ -136,12 +137,12 @@ func (d *Devices) heldBlock(ctx context.Context, m *Machine) {
 		if st == nil || !m.blockedBotChat(ctx, r.SessionID) {
 			continue
 		}
-		failure, reason := db.HeldRefused, i18n.T(i18n.Default, "rpc-errors.bot_blocked")
-		if r.Failure == db.HeldUnclear {
-			failure, reason = db.HeldUnclear, ""
+		failure, reason := heldstore.HeldRefused, i18n.T(i18n.Default, "rpc-errors.bot_blocked")
+		if r.Failure == heldstore.HeldUnclear {
+			failure, reason = heldstore.HeldUnclear, ""
 		}
 		sctx, cancel := heldStoreCtx(ctx)
-		ok, err := st.SettleHeldOperation(sctx, r.Seq, db.HeldWaiting, db.HeldFailed, failure, reason)
+		ok, err := st.SettleHeldOperation(sctx, r.Seq, heldstore.HeldWaiting, heldstore.HeldFailed, failure, reason)
 		cancel()
 		if err != nil {
 			d.logf("[%s] %s: a held message for a blocked bot not ended: %v", machine, r.SessionID, err)
@@ -152,8 +153,8 @@ func (d *Devices) heldBlock(ctx context.Context, m *Machine) {
 			continue
 		}
 		h.mu.Lock()
-		if row := h.rowLocked(machine, r.Seq); row != nil && row.State == db.HeldWaiting {
-			row.State, row.Failure, row.Error, changed = db.HeldFailed, failure, reason, true
+		if row := h.rowLocked(machine, r.Seq); row != nil && row.State == heldstore.HeldWaiting {
+			row.State, row.Failure, row.Error, changed = heldstore.HeldFailed, failure, reason, true
 		}
 		h.mu.Unlock()
 	}

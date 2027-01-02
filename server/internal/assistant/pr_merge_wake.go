@@ -19,7 +19,7 @@ import (
 //
 // When applyPRStatus observes an open supervised task's delivery PR transition to merged (and no other delivery PR of
 // that task remains open), a park waiting on that PR continues using the existing supervisequeue.SigReview path, while other tasks,
-// including ones parked on something else (a date, a person), receive a durable, idempotent sigPRMerged wake without
+// including ones parked on something else (a date, a person), receive a durable, idempotent supervisequeue.SigPRMerged wake without
 // mutating Supervision.State, without ending an unrelated park, and without blindly marking the task done.
 
 // prMergeSignalKey returns the canonical signal key for a merged delivery PR.
@@ -39,7 +39,7 @@ func prMergeSignalKeyFor(prURL, generation string) string {
 	return key
 }
 
-func concernGeneration(t Todo) string {
+func concernGeneration(t todobook.Todo) string {
 	if !t.IsConcern() || t.ReopenedAt == nil || t.ReopenedAt.IsZero() {
 		return ""
 	}
@@ -49,7 +49,7 @@ func concernGeneration(t Todo) string {
 // checkUnparkedPRMerged verifies that t is an unparked open supervised task whose delivery PR prURL is observed as
 // merged and that no other bound delivery PR of t remains open or unobserved.
 // A non-nil error indicates a transient store read failure (caller should retry rather than drop permanently).
-func (s *Service) checkUnparkedPRMerged(ctx context.Context, t Todo, prURL string) ([]string, bool, error) {
+func (s *Service) checkUnparkedPRMerged(ctx context.Context, t todobook.Todo, prURL string) ([]string, bool, error) {
 	if t.DoneAt != nil || t.Cancelled() || t.StartError != "" || isAskTodo(t.ID) {
 		return nil, false, nil
 	}
@@ -133,29 +133,29 @@ func (s *Service) prMergeWakeRecorded(ctx context.Context, todoID, prURL string,
 		return false, nil
 	}
 	if box, ok := s.todoOutbox(); ok {
-		g := superviseSignal{Todo: todoID, Kind: sigPRMerged, Key: prMergeSignalKeyFor(prURL, gen)}
+		g := supervisequeue.Signal{Todo: todoID, Kind: supervisequeue.SigPRMerged, Key: prMergeSignalKeyFor(prURL, gen)}
 		e, found, err := box.Lookup(ctx, wakeDeliveryKey(g))
 		if err != nil || found {
 			return found && e.State() == todoruntime.Acked(), err
 		}
 	}
-	return s.todos.markers.MergeRecorded(ctx, key)
+	return s.book().MergeWakeRecorded(ctx, key)
 }
 
 // prMergeWakeTold records the PRs and child sets carried by delivered closeout signals.
-func (s *Service) prMergeWakeTold(ctx context.Context, list []superviseSignal) {
-	var merged []superviseSignal
-	var coveredParents []superviseSignal
+func (s *Service) prMergeWakeTold(ctx context.Context, list []supervisequeue.Signal) {
+	var merged []supervisequeue.Signal
+	var coveredParents []supervisequeue.Signal
 	for _, g := range legacyTodoSignals(list) {
 		switch g.Kind {
-		case sigParentCloseout:
+		case supervisequeue.SigParentCloseout:
 			if len(g.MergedPRs) > 0 {
 				merged = append(merged, g)
 			}
-		case sigPRMerged:
+		case supervisequeue.SigPRMerged:
 			merged = append(merged, g)
 			if g.ClosedChildren != nil {
-				coveredParents = append(coveredParents, superviseSignal{Todo: g.Todo, Kind: sigParentCloseout, Key: g.ClosedChildren.Key, To: g.To})
+				coveredParents = append(coveredParents, supervisequeue.Signal{Todo: g.Todo, Kind: supervisequeue.SigParentCloseout, Key: g.ClosedChildren.Key, To: g.To})
 			}
 		}
 	}
@@ -163,22 +163,22 @@ func (s *Service) prMergeWakeTold(ctx context.Context, list []superviseSignal) {
 	for _, g := range merged {
 		merges = append(merges, wakemarks.NewMerge(g.Todo, g.PRURL, g.GenerationKey, g.MergedPRs))
 	}
-	s.todos.markers.RememberMerged(ctx, merges)
+	s.book().RememberMergedWakes(ctx, merges)
 	parents := make([]wakemarks.Delivered, 0, len(coveredParents))
 	for _, g := range coveredParents {
 		parents = append(parents, wakemarks.NewDelivered(g.Todo, g.Key, g.To))
 	}
-	s.todos.markers.RememberParents(ctx, parents)
+	s.book().RememberParents(ctx, parents)
 }
 
-// clearSentPRMerged removes in-memory sent markers for sigPRMerged signals dropped as moot before delivery.
-func (s *Service) clearSentPRMerged(list []superviseSignal) {
+// clearSentPRMerged removes in-memory sent markers for supervisequeue.SigPRMerged signals dropped as moot before delivery.
+func (s *Service) clearSentPRMerged(list []supervisequeue.Signal) {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, g := range list {
-		if g.Kind == sigPRMerged && b.sent[g.id()] == g.Key {
-			delete(b.sent, g.id())
+		if g.Kind == supervisequeue.SigPRMerged && b.sent[g.ID()] == g.Key {
+			delete(b.sent, g.ID())
 		}
 	}
 }
@@ -188,19 +188,19 @@ func (s *Service) hasPendingReviewSignal(todoID string) bool {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	_, ok := b.pending[(superviseSignal{Todo: todoID, Kind: supervisequeue.SigReview}).id()]
+	_, ok := b.pending[(supervisequeue.Signal{Todo: todoID, Kind: supervisequeue.SigReview}).ID()]
 	return ok
 }
 
-// maybeEmitUnparkedPRMerged emits one durable, idempotent sigPRMerged wake when an unparked open supervised task's
+// maybeEmitUnparkedPRMerged emits one durable, idempotent supervisequeue.SigPRMerged wake when an unparked open supervised task's
 // delivery PR transitions to merged (or is observed merged while sitting in stage: merge / waiting supervision) and no
 // other delivery PR of the task remains open. Parked tasks (including unrelated active parks) and tasks already
 // carrying a PR-park or pending supervisequeue.SigReview wake are left untouched.
-func (s *Service) maybeEmitUnparkedPRMerged(ctx context.Context, todoID, prURL string, held *TaskReview, parkWoke, wasOpen bool, preStage string) error {
+func (s *Service) maybeEmitUnparkedPRMerged(ctx context.Context, todoID, prURL string, held *todobook.TaskReview, parkWoke, wasOpen bool, preStage string) error {
 	if parkWoke || todobook.ParkWaitsOnPR(held, prURL) {
 		return nil
 	}
-	cur, ok := s.todoNow(todoID)
+	cur, ok := s.book().Now(todoID)
 	if !ok {
 		return nil
 	}
@@ -234,9 +234,9 @@ func (s *Service) maybeEmitUnparkedPRMerged(ctx context.Context, todoID, prURL s
 	if recorded {
 		return nil
 	}
-	g := superviseSignal{
+	g := supervisequeue.Signal{
 		Todo:          cur.ID,
-		Kind:          sigPRMerged,
+		Kind:          supervisequeue.SigPRMerged,
 		PRURL:         prURL,
 		MergedPRs:     append([]string{}, otherMerged...),
 		Key:           prMergeSignalKeyFor(prURL, generation),
@@ -245,18 +245,18 @@ func (s *Service) maybeEmitUnparkedPRMerged(ctx context.Context, todoID, prURL s
 	if cur.IsConcern() {
 		if children, evidence, ready, err := s.checkParentCloseoutReady(ctx, cur); err == nil && ready {
 			key := parentCloseoutKey(cur, children)
-			if !s.pendingConcernCloseout(cur.ID, func(g superviseSignal) bool { return g.Kind == sigParentCloseout && g.Key == key }) {
-				g.ClosedChildren = &concernClosedChildren{Key: key, Children: evidence}
+			if !s.pendingConcernCloseout(cur.ID, func(g supervisequeue.Signal) bool { return g.Kind == supervisequeue.SigParentCloseout && g.Key == key }) {
+				g.ClosedChildren = &supervisequeue.ConcernClosedChildren{Key: key, Children: evidence}
 			}
 		}
 	}
 	return s.enqueueTodoWake(ctx, g)
 }
 
-// prMergedDigestEntry builds and revalidates a sigPRMerged supervision entry at delivery time, returning retry=true on
+// prMergedDigestEntry builds and revalidates a supervisequeue.SigPRMerged supervision entry at delivery time, returning retry=true on
 // transient repository-store read failures.
-func (s *Service) prMergedDigestEntry(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
-	t, ok := s.todoNow(g.Todo)
+func (s *Service) prMergedDigestEntry(ctx context.Context, g supervisequeue.Signal, web string) (prompts.SuperviseEntry, bool, bool) {
+	t, ok := s.book().Now(g.Todo)
 	if !ok || t.DoneAt != nil || !t.IsConcern() && (t.Supervision == nil || g.ClosedChildren != nil) {
 		return prompts.SuperviseEntry{}, false, false
 	}
@@ -283,7 +283,7 @@ func (s *Service) prMergedDigestEntry(ctx context.Context, g superviseSignal, we
 	e := prompts.SuperviseEntry{
 		ID:     t.ID,
 		Title:  t.Title,
-		Kind:   sigPRMerged,
+		Kind:   supervisequeue.SigPRMerged,
 		Detail: prompts.RenderPRMergedWake(wake),
 		Link:   todoLink(web, t.ID),
 		Quiet:  t.Quiet,
@@ -298,7 +298,7 @@ func (s *Service) prMergedDigestEntry(ctx context.Context, g superviseSignal, we
 }
 
 // parkedReason is what task supervision v is parked for, "" when it is not parked.
-func parkedReason(v *Supervision) string {
+func parkedReason(v *todobook.Supervision) string {
 	if r := v.Parking(); r != nil {
 		return r.Reason
 	}

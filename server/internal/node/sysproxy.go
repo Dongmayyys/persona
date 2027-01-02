@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/netproxy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 )
 
@@ -50,7 +51,7 @@ var shellProxyEnvClear = []string{
 }
 
 // shellProxyGuardEnv disables interactive startup prompts and auto-updates from oh-my-zsh, oh-my-bash, and
-// powerlevel10k while probing the login shell (mirrors startShellEnv's startup guards without setting agentMarkEnv).
+// powerlevel10k while probing the login shell (mirrors startShellEnvFor("")'s startup guards without setting agentMarkEnv).
 var shellProxyGuardEnv = [][2]string{
 	{"DISABLE_AUTO_UPDATE", "true"},
 	{"DISABLE_UPDATE_PROMPT", "true"},
@@ -102,7 +103,7 @@ func readShellProxy(ctx context.Context) shellProxy {
 			cmd.Dir = home
 		}
 	}
-	env := withoutEnv(os.Environ(), shellProxyEnvClear)
+	env := modelswitch.WithoutEnv(os.Environ(), shellProxyEnvClear)
 	for _, kv := range shellProxyGuardEnv {
 		env = setEnvVar(env, kv[0], kv[1])
 	}

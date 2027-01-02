@@ -34,13 +34,13 @@ func (c *Component) hydrateReportProgress(ctx context.Context, id string, in *jo
 	if !hasAgent {
 		return
 	}
-	store := c.host.Store()
+	store := c.store()
 	if store == nil {
 		return
 	}
 	rows, err := store.FeedByRef(ctx, id, []string{feedReportKind}, reportProgressFeedLimit)
 	if err != nil {
-		c.host.Logf("todo %s: report progress feed: %v", id, err)
+		c.logf("todo %s: report progress feed: %v", id, err)
 		return
 	}
 	for _, row := range rows {
@@ -54,7 +54,7 @@ func (c *Component) hydrateReportProgress(ctx context.Context, id string, in *jo
 			continue
 		}
 		var body assistantwire.FeedReportBody
-		if json.Unmarshal(row.Body, &body) != nil || !validReportKind(body.Kind) || taskapp.IsCodexRouteProgress(body.Kind, body.Text) {
+		if json.Unmarshal(row.Body, &body) != nil || !validReportKind(string(body.Kind)) || taskapp.IsCodexRouteProgress(string(body.Kind), body.Text) {
 			continue
 		}
 		text := textfmt.Clip(textfmt.OneLine(body.Text), reportProgressTextRunes)

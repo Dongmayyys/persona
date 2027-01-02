@@ -132,7 +132,6 @@ func cloneRolePipeline(p *assistantwire.RolePipelineSummary) *assistantwire.Role
 		out.Stages[i].VerifySeats = slices.Clone(out.Stages[i].VerifySeats)
 	}
 	out.LastSwap, out.Handler = OwnCopy(p.LastSwap), OwnCopy(p.Handler)
-	out.VisibleInDock, out.OwnerActionRequired = OwnCopy(p.VisibleInDock), OwnCopy(p.OwnerActionRequired)
 	out.SuggestedActions = slices.Clone(p.SuggestedActions)
 	return &out
 }
@@ -158,7 +157,6 @@ func (r TaskReview) clone() TaskReview {
 	r.Options = slices.Clone(r.Options)
 	for i := range r.Options {
 		o := &r.Options[i]
-		o.DropsFindings = slices.Clone(o.DropsFindings)
 		if o.ExecutionPermission = OwnCopy(o.ExecutionPermission); o.ExecutionPermission != nil {
 			o.ExecutionPermission.AllowedModes = slices.Clone(o.ExecutionPermission.AllowedModes)
 		}
@@ -195,15 +193,4 @@ func (d *ReviewDelivery) clone() *ReviewDelivery {
 		out.OwnerAttestation = a
 	}
 	return &out
-}
-
-func (f RecordedFinding) clone() RecordedFinding {
-	f.Disposition.FollowUps = slices.Clone(f.Disposition.FollowUps)
-	f.OwnerAbandonments = maps.Clone(f.OwnerAbandonments)
-	for id, decision := range f.OwnerAbandonments {
-		decision.DropsFindings = slices.Clone(decision.DropsFindings)
-		f.OwnerAbandonments[id] = decision
-	}
-	f.DeletedAbandonments = maps.Clone(f.DeletedAbandonments)
-	return f
 }

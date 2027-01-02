@@ -64,13 +64,23 @@ func reviewRoutesAs(hub *Hub, caller principal) http.Handler {
 func TestReviewOwnerRejectsPairedAndExtensionCredentials(t *testing.T) {
 	h := new(Hub)
 	setDefaultManagerFeatures(h, []string{"modules", "module.external-review"})
-	for _, caller := range []principal{{Role: roleFull, PairHash: "paired"}, {Role: roleFull, Extension: "extension"}} {
-		response := httptest.NewRecorder()
-		reviewRoutesAs(h, caller).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/v1/review-shares", nil))
-		if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "permission_denied") {
-			t.Fatalf("expected denial before store access, got %d %s", response.Code, response.Body)
+	reviewtest.CheckOwnerCredentialDenial(t,
+		reviewRoutesAs(h, principal{Role: roleFull, PairHash: "paired"}),
+		reviewRoutesAs(h, principal{Role: roleFull, Extension: "extension"}),
+	)
+	reviewtest.CheckReviewStoreAdaptsRawDB(t, func(raw any) any {
+		s, _ := raw.(Store)
+		if m, ok := raw.(*reviewtest.Memory); ok {
+			s = &fakeReviewHubStore{Memory: m}
 		}
-	}
+		if got := (&Hub{store: s}).reviewStore(); got != nil {
+			if f, ok := got.(*fakeReviewHubStore); ok {
+				return f.Memory
+			}
+			return got
+		}
+		return nil
+	})
 }
 
 func reviewNotifications(t *testing.T, hub *Hub) <-chan []byte {
@@ -83,19 +93,7 @@ func reviewNotifications(t *testing.T, hub *Hub) <-chan []byte {
 
 func TestReviewRedactionInLogsAndRoutes(t *testing.T) {
 	tok := "abcdefghijklmnopqrstuvwxyz0123456789ABCD"
-	for _, p := range []string{
-		"/r/" + tok,
-		"/api/public/reviews/" + tok,
-		"/api/public/reviews/" + tok + "/comments",
-		"/api/public/reviews/" + tok + "/assets/asset12345",
-	} {
-		if got := loggedPath(p); strings.Contains(got, tok) || strings.Contains(got, "asset12345") {
-			t.Fatalf("loggedPath(%q) leaked secret/id: %q", p, got)
-		}
-		if got := routeOf(httptest.NewRequest(http.MethodGet, p, nil)); strings.Contains(got, tok) {
-			t.Fatalf("routeOf(%q) leaked secret: %q", p, got)
-		}
-	}
+	reviewtest.CheckRedactionInLogsAndRoutes(t, tok, loggedPath, routeOf)
 
 	h, _ := newTestReviewHub(t)
 	var logBuf bytes.Buffer
@@ -148,7 +146,7 @@ func reviewManagers(t *testing.T) (*Hub, reviewtest.Fixture) {
 	hub, fixture := newTestReviewHub(t)
 	hub.cfg.Machines = []MachineConfig{{ID: "m-a"}, {ID: "m-b"}}
 	for mid, owner := range map[string]string{"m-a": assistantwire.AssistantID, "m-b": "mgr-b"} {
-		_ = hub.devices.owners.Transfer(context.Background(), nil, mid, owner, "")
+		hub.restoreOwner(mid, owner)
 	}
 	hub.bus.current["mgr-b"] = &busConn{presence: busPresence{ID: "mgr-b", Features: []string{"modules", "module.external-review"}}}
 	return hub, fixture
@@ -167,7 +165,7 @@ func TestAssistantAppReviewsSecondaryManagerIsolationAndPreLimitScope(t *testing
 func TestReviewSectionLabelsSeenAndPersistentEcho(t *testing.T) {
 	h, fixture := newTestReviewHub(t)
 	h.store = &fakeReviewHubStore{Store: newPairStore(), Memory: fixture.Store}
-	_ = h.devices.owners.Transfer(context.Background(), nil, "m-1", assistantwire.AssistantID, "")
+	h.restoreOwner("m-1", assistantwire.AssistantID)
 	messages := reviewNotifications(t, h)
 	mgr, _ := connectInboxManager(t, h)
 	h.bus.mu.Lock()
@@ -206,7 +204,7 @@ func TestOwnerReviewAssetEndpoint(t *testing.T) {
 func TestExternalReviewPluginOptInGate(t *testing.T) {
 	h, fixture := newTestReviewHub(t)
 	h.cfg.Machines = []MachineConfig{{ID: "m-1"}}
-	_ = h.devices.owners.Transfer(context.Background(), nil, "m-1", assistantwire.AssistantID, "")
+	h.restoreOwner("m-1", assistantwire.AssistantID)
 	reviewtest.CheckOptInGate(t, fixture, reviewNotifications(t, h), func(f []string) { setDefaultManagerFeatures(h, f) }, h.assistantAppCall)
 }
 

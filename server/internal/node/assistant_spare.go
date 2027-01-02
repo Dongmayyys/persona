@@ -34,64 +34,32 @@ func (plainCLI) spareProfile(_ context.Context, _, asked string) (string, error)
 // adopted by a conversation that asked for interactive.
 func (claudeCLI) keepsSpare(execution modelExecution) bool { return !execution.Interactive }
 func (c claudeCLI) spareProfile(ctx context.Context, launcher, asked string) (string, error) {
-	return c.n.assistantProfileSelection(ctx, "", launcher, asked, false)
+	return c.n.selectProfile(ctx, "", launcher, asked, false)
 }
 
 // TRAE requires the origin at startup.
 func (traexCLI) keepsSpare(modelExecution) bool { return false }
 
-// adoptSpareFor hands the warm spare process to a new conversation in mode when it fits (same directory and launcher,
-// fresh).
-func (n *Node) adoptSpareFor(cwd, launcher, mode string, options ...modelExecution) *nodeassistant.Process {
-	p := n.adoptSpareProc(cwd, launcher, mode, options...)
-	if p != nil { // now the conversation's: recorded as its start (write_boundary_starts.go)
-		execution := executionOption(options)
-		n.recordWriteBoundaryStart(p.ID(), execution.IsMain, execution.Origin == originInbox, p.StartedWith().WritePolicy)
-	}
-	return p
-}
-
-func (n *Node) adoptSpareProc(cwd, launcher, mode string, options ...modelExecution) *nodeassistant.Process {
-	writePolicy := n.assistantWriteLaunchPolicy(context.Background(), executionOption(options))
-	n.mu.Lock()
+// adoptSpareFor supplies the observed catalog and records the boundary of the
+// process the seat actually adopted. Only a resolved Claude profile can match.
+func (n *Node) adoptSpareFor(cwd, launcher, mode string, selected *string, options ...modelExecution) *nodeassistant.Process {
+	execution := executionOption(options)
+	writePolicy := n.writes().LaunchPolicy(context.Background(), execution.Execution)
 	p := n.processes.Spare()
-	n.mu.Unlock()
 	if p == nil || mode == proto.ModeBypass && !p.TakesModeEachTurn() {
 		return nil
 	}
 	stale, _ := n.staleCatalog(context.Background(), p, nil)
-	n.mu.Lock()
-	if n.processes.Spare() != p {
-		n.mu.Unlock()
-		return nil
-	}
-	if stale {
-		n.processes.TakeSpare()
-		n.mu.Unlock()
-		p.Stop()
-		return nil
-	}
-	defer n.mu.Unlock()
-	execution, with := executionOption(options), p.StartedWith()
-	if !p.Fits(n.spareNeedLocked(p, cmp.Or(cwd, with.Cwd), cmp.Or(launcher, with.Launcher), execution, writePolicy), nodeassistant.SpareMaxAge) {
-		return nil
-	}
-	// A warm spare was started with the ordinary built-in list and shared auto-memory. Inbox must start cold with its
-	// restricted tools and without shared auto-memory (#21454).
-	if execution.Origin == originInbox || execution.Visitor || with.Visitor {
-		return nil
-	}
-	n.processes.AdoptSpare()
-	n.seat().Keep(p)
-	return p
-}
-
-// spareNeedLocked is what a conversation started now in cwd, on launcher for execution, needs of the warm process p.
-func (n *Node) spareNeedLocked(p *nodeassistant.Process, cwd, launcher string, execution modelExecution, writePolicy proto.AssistantWriteBoundary) agentexec.SpareNeed {
 	with := p.StartedWith()
-	return agentexec.SpareNeed{Launcher: launcher, Cwd: cwd, Fingerprint: n.executionFingerprint(with.Launcher, execution), WritePolicy: writePolicy,
-		SameProfile: sameAssistantProfile(p.ConfigDir(), execution.ConfigDir), MCPRevision: n.assistantPrepared[assistantPrepareDir(with.Cwd)].mcpMounts.Revision,
-		Categories: n.processCategoriesLocked(with.Cwd, ""), ToolSearchRefused: n.toolSearchRefused(with.Launcher, p.RunningModel(), with.Endpoint)}
+	need := n.processes.SpareNeed(p, n.dir, selected, agentexec.SpareNeed{
+		Cwd: cmp.Or(cwd, with.Cwd), Launcher: cmp.Or(launcher, with.Launcher), Fingerprint: n.executionFingerprint(with.Launcher, execution),
+		WritePolicy: writePolicy, Categories: n.preparations.Categories(with.Cwd),
+	})
+	adopted := n.seat().AdoptSpare(p, stale, need, execution.Execution)
+	if adopted != nil {
+		n.recordWriteBoundaryStart(adopted.ID(), execution.IsMain, execution.Origin == originInbox, with.WritePolicy)
+	}
+	return adopted
 }
 
 // assistantWarm makes sure a fresh spare process is waiting for the next new conversation.
@@ -118,7 +86,7 @@ func (n *Node) assistantWarm(cwd, launcher string, options ...modelExecution) er
 	if err := n.validAssistantModes(context.Background(), launcher, "", execution.Effort); err != nil {
 		return err
 	}
-	if err := n.ensureManaged(context.Background(), launcher); err != nil {
+	if err := n.managed.Ensure(context.Background(), launcher, n); err != nil {
 		return err
 	}
 	// The main chat's spare starts with its window as the main conversation's start carries it (admitAssistant, #7314).
@@ -129,9 +97,7 @@ func (n *Node) assistantWarm(cwd, launcher string, options ...modelExecution) er
 	}
 	cli := n.cli(agent)
 	if !cli.keepsSpare(execution) {
-		n.mu.Lock()
 		old := n.processes.TakeSpare()
-		n.mu.Unlock()
 		if old != nil {
 			old.Stop()
 		}
@@ -143,26 +109,22 @@ func (n *Node) assistantWarm(cwd, launcher string, options ...modelExecution) er
 	if execution.FixedInstructions == "" {
 		execution.FixedInstructions, _ = nodeassistant.ReadPreparedInstructions(cwd, !cli.readsClaudeFile())
 	}
-	writePolicy := n.assistantWriteLaunchPolicy(context.Background(), execution)
-	n.mu.Lock()
-	old := n.processes.Spare()
-	if old != nil && old.Fits(n.spareNeedLocked(old, cwd, launcher, execution, writePolicy), nodeassistant.SpareMaxAge/2) {
-		n.mu.Unlock()
-		return nil
-	}
-	n.processes.TakeSpare()
-	n.mu.Unlock()
-	if old != nil {
-		old.Stop()
+	writePolicy := n.writes().LaunchPolicy(context.Background(), execution.Execution)
+	if old := n.processes.Spare(); old != nil {
+		with := old.StartedWith()
+		need := n.processes.SpareNeed(old, n.dir, &execution.ConfigDir, agentexec.SpareNeed{
+			Cwd: cwd, Launcher: launcher, Fingerprint: n.executionFingerprint(with.Launcher, execution),
+			WritePolicy: writePolicy, Categories: n.preparations.Categories(with.Cwd),
+		})
+		if !n.processes.RefreshSpare(old, need) {
+			return nil
+		}
 	}
 	p, err := n.spawnAssistant("", cwd, launcher, false, true, execution)
 	if err != nil {
 		return err
 	}
-	n.mu.Lock()
-	kept := n.processes.KeepSpare(p)
-	n.mu.Unlock()
-	if !kept { // a concurrent warm won, or it exited already
+	if !n.processes.KeepSpare(p) { // a concurrent warm won, or it exited already
 		p.Stop()
 	}
 	return nil

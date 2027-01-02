@@ -249,6 +249,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "the main chat's last seven days of capability calls, always-loaded context budget, and pin or fold recommendations",
 			Value: "read-only (get)",
 		},
+		"assistant.review_slot_gate": {
+			Title: "Independent task reviews",
+			About: "Keep reviewers on the original task. Shadow warns about missing parents. Enforce blocks those requests. Off keeps existing behavior.",
+			Value: `"off" (default), "shadow", "enforce" or {"mode":"shadow","directions":{"<direction>":"enforce"}}`,
+		},
 		"assistant.max_rework_rounds": {
 			Title: "Maximum rework rounds",
 			About: "how many consecutive stalled or low-ROI rework rounds a task may take before escalating to needs_user, " +
@@ -576,8 +581,8 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Value: "true or false (default false)",
 		},
 		InboxReconcileOverrideKey: {
-			Title: "Let the assistant close resolved Inbox items with pending replies or suggestions",
-			About: "Off by default. With evidence of resolution, the owner's assistant can close an item even if a reply appears due, a suggestion awaits confirmation or an owner response awaits review. This discards pending suggestions, responses and reminders without sending anything. Undo reopens the item only. Every setting change requires owner confirmation.",
+			Title: "Let the assistant close Inbox items with a pending suggestion or response review",
+			About: "Off by default. When on, the owner's assistant can close an item that still holds a pending suggestion awaiting confirmation or an owner response awaiting review. Closing discards the pending suggestion and response (and clears scheduled follow-up checks) without sending anything; evidence of resolution is optional. Undo reopens the item only. Every setting change requires owner confirmation.",
 			Value: "true or false (default false)",
 		},
 		"inbox.todo_forward.enabled": {
@@ -741,6 +746,13 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "which launcher (model) new Persona conversations start with by default",
 			Value: "a launcher name from this setting's get",
 		},
+		MachineIDKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_machine_id"),
+			About: "which computer new Persona conversations and defaults inheriting the assistant placement run on by default; " +
+				"changing it moves future conversations immediately while existing conversations (including the main conversation) " +
+				"keep running where they are. Every change requires owner confirmation",
+			Value: "a registered computer ID from this setting's get",
+		},
 		"model_profiles.bindings": {
 			Title: "Model profile purpose and launcher bindings",
 			About: "one model profile's purpose bindings and managed-launcher model fields; set atomically patches the named profile at the revision read for its approval card, without applying current settings or changing tiers",
@@ -837,11 +849,12 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		"assistant.memory_applicability": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_memory_applicability"),
 			About: "off (the default): memory-extension entries are assembled exactly as before, even when they carry the optional " +
-				"where/who/when blocks, and no delivery journal is written. On: an entry with a block is checked against the current " +
+				"where/who/when blocks. On: an entry with a block is checked against the current " +
 				"system/space/project/task line, the main/leader/worker/background role and its start/end dates or closed to-do event; " +
 				"a proven mismatch is left out while unknown facts fail open. The existing sensitivity, owner-personal, scene, budget " +
-				"and per-turn deduplication rules are unchanged. The same switch records the extension-local entry ids actually " +
-				"delivered, the conversation, role, space/project, scene and time for 30 days; entry text is never recorded and the " +
+				"and per-turn deduplication rules are unchanged. Delivery journaling is independent of this switch: the manager records " +
+				"the extension-local entry ids actually delivered, the rendered byte total for each row, the conversation, role, " +
+				"space/project, scene and time for 30 days; entry text is never recorded and the " +
 				"memory lines shown to the assistant never print ids. An authorized memory extension can query its own ids and date " +
 				"range through assistant.memory_deliveries.list. Applies from the next message; off is the one-step rollback.",
 			Value: "true or false (default false)",
@@ -940,6 +953,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 const (
 	directionPromptSettingPrefix           = "direction."
 	directionPromptSettingSuffix           = ".prompt"
+	directionProjectSettingSuffix          = ".project"
 	directionAutoReviewPolicySettingSuffix = ".auto_review_policy"
 )
 
@@ -954,6 +968,21 @@ func DirectionPromptID(key string) (string, bool) {
 		return "", false
 	}
 	id := strings.TrimSuffix(strings.TrimPrefix(key, directionPromptSettingPrefix), directionPromptSettingSuffix)
+	return id, id != ""
+}
+
+// DirectionProjectKey names a direction's knowledge-base project binding proposal (#32649). The value itself lives in
+// assistant.conversation_projects; the key only carries the approval card and the location check.
+func DirectionProjectKey(id string) string {
+	return directionPromptSettingPrefix + id + directionProjectSettingSuffix
+}
+
+// DirectionProjectID recognizes the keys owned by direction project proposals.
+func DirectionProjectID(key string) (string, bool) {
+	if !strings.HasPrefix(key, directionPromptSettingPrefix) || !strings.HasSuffix(key, directionProjectSettingSuffix) {
+		return "", false
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(key, directionPromptSettingPrefix), directionProjectSettingSuffix)
 	return id, id != ""
 }
 
@@ -1004,6 +1033,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.task_workspace_preference":           "title_task_workspace_preference",
 	"assistant.start_requested_tasks":               "title_start_requested_tasks",
 	"assistant.launcher":                            "title_launcher",
+	MachineIDKey:                                    "title_machine_id",
 	LaunchersHiddenKey:                              "title_launcher",
 	"assistant.recording_days":                      "title_recording_days",
 	"assistant.recording_audio_days":                "title_recording_audio_days",

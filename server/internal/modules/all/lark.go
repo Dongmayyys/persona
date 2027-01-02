@@ -7,10 +7,10 @@ import (
 	"net/http"
 
 	larkext "github.com/nwverse/persona/server/extensions/lark"
+	"github.com/nwverse/persona/server/extensions/lark/inboxjob"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/capabilitywire"
-	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/cliwire"
 	"github.com/nwverse/persona/server/internal/larkhost"
@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/modules/lark/larkcli"
 	"github.com/nwverse/persona/server/internal/modules/lark/larksync"
 	"github.com/nwverse/persona/server/internal/modules/lark/meetingbot"
+	"github.com/nwverse/persona/server/internal/modules/lark/mentions"
 )
 
 // The Feishu / Lark module: the bot's client (internal/botport) and the lark-cli adapter and its connector
@@ -66,17 +67,34 @@ func init() {
 		NewSyncService: func(h botport.SyncHost) botport.SyncService {
 			return larksync.NewService(h)
 		},
+		NewMentions: func(h botport.MentionsHost) botport.Mentions {
+			return mentions.NewService(h)
+		},
 		SyncSuccessor: capabilitywire.SuccessorDecl{
 			Capability:     larksyncwire.CapabilitySync,
 			Point:          "connectors",
 			ExtensionID:    successorExtensionID,
 			ContributionID: capabilitywire.ContributionID(larksyncwire.ConnectorID),
 		},
-		BotSuccessor: capabilitywire.SuccessorDecl{
-			Capability:     larksyncwire.CapabilityBot,
-			Point:          "channel",
+		InboxSuccessor: capabilitywire.SuccessorDecl{
+			Capability:     larksyncwire.CapabilityInbox,
+			Point:          "connectors",
 			ExtensionID:    successorExtensionID,
-			ContributionID: capabilitywire.ContributionID(channel.Feishu),
+			ContributionID: inboxjob.ConnectorID,
+			Feeds:          cliwire.ConnectorID,
+		},
+		PrepareTransfer: func(ctx context.Context, meetings botport.MeetingService, probe func(context.Context) (string, error)) (string, botport.ChatLock, botport.ConvertChat, error) {
+			if svc, ok := meetings.(*meetingbot.Service); ok && meetingbot.InMeeting(svc) {
+				return "", nil, nil, botport.ErrUnavailable
+			}
+			id, err := probe(ctx)
+			return id, func(ctx context.Context, change func() error) error {
+				layer, ok := larkhost.LayerFrom(ctx).(*lark.Layer)
+				if !ok {
+					return botport.ErrUnavailable
+				}
+				return lark.WithChatTransfer(layer, change)
+			}, lark.ConvertBotChat, err
 		},
 		WakeConnectorID: "larkx",
 		NewMeetingService: func(h botport.MeetingHost) botport.MeetingService {

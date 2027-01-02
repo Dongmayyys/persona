@@ -24,7 +24,7 @@ import (
 
 type externalRunList struct {
 	Todos []struct {
-		Todo
+		todobook.Todo
 		View assistantwire.TodoSummary `json:"view"`
 	} `json:"todos"`
 	Counts assistantwire.TodoCounts `json:"counts"`
@@ -160,7 +160,7 @@ func TestTodoExternalRunWakesSupervision(t *testing.T) {
 		externalRunBody("workflow", "run-failed", assistantwire.TodoExternalRunStatusFailed, at.Add(time.Minute))); w.Code != http.StatusOK {
 		t.Fatalf("failed: %d %s", w.Code, w.Body.String())
 	}
-	if !strings.Contains(strings.Join(pendingKinds(s, failed.ID), ","), sigIdle) {
+	if !strings.Contains(strings.Join(pendingKinds(s, failed.ID), ","), supervisequeue.SigIdle) {
 		t.Fatalf("failed run did not wake follow-up: %v", pendingKinds(s, failed.ID))
 	}
 }
@@ -237,7 +237,7 @@ func TestTodoExternalRunReviewRollsBackAndRetries(t *testing.T) {
 	if signals := watchSignals(reloaded, nil, at); len(signals) != 1 || signals[0].Kind != supervisequeue.SigReview {
 		t.Fatalf("the reloaded review cannot be recovered: %+v", signals)
 	}
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewRework; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewRework; return true }); err != nil {
 		t.Fatal(err)
 	}
 	if w := serve(s, http.MethodPut, path, done); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"changed":false`) {
@@ -385,7 +385,7 @@ func TestTodoExternalRunUpdateAfterUnlinkDoesNotRelink(t *testing.T) {
 	if w := serve(s, http.MethodDelete, "/api/v1/todos/"+todo.ID+"/external-run", ""); w.Code != http.StatusOK {
 		t.Fatalf("unlink: %d %s", w.Code, w.Body.String())
 	}
-	if _, _, err := s.putTodoExternalRun(context.Background(), todo.ID, run, externalRunUpdate); !errors.Is(err, errTodoExternalRunNotLinked) {
+	if _, _, err := s.putTodoExternalRun(context.Background(), todo.ID, run, externalRunUpdate); !errors.Is(err, todobook.ErrExternalRunNotLinked) {
 		t.Fatalf("update after unlink = %v", err)
 	}
 	if got := todoNow(s, todo.ID); got.ExternalRun != nil {
@@ -413,10 +413,8 @@ func TestTodoExternalRunConcurrentReadWrite(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 100; i++ {
-			s.todos.mu.Lock()
-			s.todos.todos[todo.ID].UpdatedAt = time.Now().UTC()
-			s.todos.mu.Unlock()
-			s.todoNow(todo.ID)
+			s.book().PublishRuntimeStage(todo.ID, todoStageForTest(todo))
+			s.book().Now(todo.ID)
 			_ = serve(s, http.MethodGet, "/api/v1/todos", "")
 		}
 	}()
@@ -458,17 +456,17 @@ type externalRunRelayFault struct {
 }
 
 func (s *externalRunRelayFault) checkBlockedRelay(key string, value any) error {
-	if key == relayKey && s.blocked.Load() {
+	if key == relayStateKey && s.blocked.Load() {
 		raw, err := json.Marshal(value)
 		if err != nil {
 			return err
 		}
-		var state relayState
+		var state savedRelay
 		if err := json.Unmarshal(raw, &state); err != nil {
 			return err
 		}
 		for _, g := range state.SupervisePending {
-			if g.Kind == sigIdle && strings.HasPrefix(g.Key, "external-run:") {
+			if g.Kind == supervisequeue.SigIdle && strings.HasPrefix(g.Key, "external-run:") {
 				s.hit.Store(true)
 				return errors.New("test external run relay write failure")
 			}
@@ -491,7 +489,7 @@ func (s *externalRunRelayFault) CompareSettingRevision(ctx context.Context, key 
 	return s.DB.CompareSettingRevision(ctx, key, expectedRev, value)
 }
 
-func externalRunFollowUpFixture(t *testing.T, store Store) (*Service, Todo, time.Time) {
+func externalRunFollowUpFixture(t *testing.T, store Store) (*Service, todobook.Todo, time.Time) {
 	t.Helper()
 	s, _, _ := briefServiceOn(t, store, "Run the release checks")
 	holdDigest(s)
@@ -535,7 +533,7 @@ func TestTodoExternalRunFollowUpSurvivesRelayFailure(t *testing.T) {
 			if err != nil || stored.ExternalRun == nil || stored.ExternalRun.Status != terminal {
 				t.Fatalf("terminal binding was not committed: row=%+v err=%v", stored, err)
 			}
-			relayID := todo.ID + "|" + sigIdle
+			relayID := todo.ID + "|" + supervisequeue.SigIdle
 			if _, found := storedSupervisePending(t, s)[relayID]; found {
 				t.Fatal("the blocked relay write unexpectedly succeeded")
 			}
@@ -611,7 +609,7 @@ func TestTodoExternalRunFollowUpWaitsThroughPause(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireTodoDeliveryState(t, restarted, key, todoruntime.Queued())
-	if _, found := storedSupervisePending(t, restarted)[g.id()]; found {
+	if _, found := storedSupervisePending(t, restarted)[g.ID()]; found {
 		t.Fatal("the follow-up reached the relay while paused")
 	}
 
@@ -619,7 +617,7 @@ func TestTodoExternalRunFollowUpWaitsThroughPause(t *testing.T) {
 	if err := restarted.replayTodoOutbox(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if pending, found := storedSupervisePending(t, restarted)[g.id()]; !found ||
+	if pending, found := storedSupervisePending(t, restarted)[g.ID()]; !found ||
 		pending.Key != g.Key || len(pending.Deliveries) != 1 || pending.Deliveries[0] != key {
 		t.Fatalf("the original follow-up did not resume: %+v", pending)
 	}
@@ -645,7 +643,7 @@ func TestTodoExternalRunFollowUpOutboxRollback(t *testing.T) {
 		t.Fatalf("retry after recovery: %d %s", w.Code, w.Body.String())
 	}
 	var key todoruntime.Key
-	if g, ok := storedSupervisePending(t, s)[todo.ID+"|"+sigIdle]; ok && len(g.Deliveries) == 1 {
+	if g, ok := storedSupervisePending(t, s)[todo.ID+"|"+supervisequeue.SigIdle]; ok && len(g.Deliveries) == 1 {
 		key = g.Deliveries[0]
 	}
 	if key.Purpose() != todoruntime.ExternalRunFollowUp() {

@@ -4,11 +4,13 @@ package assistant
 
 import (
 	"encoding/json"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -75,7 +77,7 @@ func TestReportedTimedSupervisorActionParksAndWakes(t *testing.T) {
 				t.Fatalf("early wake: %+v", early)
 			}
 			due := watchSignals(got, nil, deadline)
-			if len(due) != 1 || due[0].Kind != sigParkedDue {
+			if len(due) != 1 || due[0].Kind != supervisequeue.SigParkedDue {
 				t.Fatalf("missing due wake: %+v", due)
 			}
 			if to := s.routeTo(t.Context(), s.settings(t.Context()), due[0], func(string) bool { return true }); to != task.Supervision.Supervisor {
@@ -129,7 +131,7 @@ func TestAmbiguousReportedWaitRequestsScheduling(t *testing.T) {
 			s.supervise.mu.Lock()
 			defer s.supervise.mu.Unlock()
 			for _, g := range s.supervise.pending {
-				if g.Kind == sigReport && strings.Contains(g.Detail, "task_review parked") {
+				if g.Kind == supervisequeue.SigReport && strings.Contains(g.Detail, "task_review parked") {
 					return
 				}
 			}
@@ -158,11 +160,10 @@ func TestCloseoutTimedSupervisorActionOverridesActorGate(t *testing.T) {
 func TestReportedMergeWaitUsesExistingEventBinding(t *testing.T) {
 	s, f, task, c, now := runtimeWaitFixture(t)
 	url := "https://github.com/example/project/pull/42"
-	s.todos.mu.Lock()
-	row := s.todos.todos[task.ID]
+	row, _ := s.book().Resident(task.ID)
 	row.PRURL = url
 	row.PRStatus = &stages.TodoPRStatus{URL: url, State: "open", HeadOID: "head-1", CheckedAt: now}
-	s.todos.mu.Unlock()
+	seedTodoMap(s, map[string]*todobook.Todo{task.ID: &row})
 	changeStage(t, s, task.ID, func(st *stages.TodoStage) { st.PR, st.Kind = url, "code" })
 	raw, _ := json.Marshal(map[string]any{"kind": "blocked", "text": "Wait for upstream merge of " + url})
 	if _, err := s.reportToSupervisor(t.Context(), c.MachineID, c.SessionID, raw, now); err != nil {
@@ -224,7 +225,7 @@ func TestReportedDateWaitLateBackfillKeepsDeadline(t *testing.T) {
 			if dueAt.Before(deadline) {
 				dueAt = deadline
 			}
-			if g, ok := parkedDueSignal(recovered, dueAt); !ok || g.Kind != sigParkedDue {
+			if g, ok := parkedDueSignal(recovered, dueAt); !ok || g.Kind != supervisequeue.SigParkedDue {
 				t.Fatalf("overdue wait not handed back: %+v %v", g, ok)
 			}
 		})

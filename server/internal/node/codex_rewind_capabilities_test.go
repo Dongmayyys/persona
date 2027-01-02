@@ -19,8 +19,8 @@ func TestCodexRewindPreservesNativePaneOperations(t *testing.T) {
 			var n *Node
 			if route == codexdaemon.RouteAppServer {
 				n, _, _, _ = daemonPane(t)
-				n.joinCodexPanes(context.Background())
-				waitFor(t, "joined", func() bool { return n.codexJoined(remoteRaw) })
+				n.codexPool.JoinPanes(context.Background(), n.codexPool.ObserveExits(&n.codexPanes))
+				waitFor(t, "joined", func() bool { return n.codexPool.Joined(remoteRaw) })
 			} else {
 				n = remoteTestNode(t)
 				// A terminal pane is bound to its raw thread only with the thread's rollout found (#13827,
@@ -38,7 +38,7 @@ func TestCodexRewindPreservesNativePaneOperations(t *testing.T) {
 			n.mu.Lock()
 			seedLiveAgent(n, remoteRaw, host.Agent{Agent: "codex", PaneID: "w1:p1", Cwd: n.home, AgentStatus: proto.StatusWorking})
 			n.mu.Unlock()
-			rows := n.sessionList(context.Background(), false)
+			rows := n.listing().List(context.Background(), false)
 			row := byID(decodeSessions(t, rows))[remoteRaw]
 			if row.Status != proto.StatusWorking || row.CodexRoute != route {
 				t.Fatalf("native row status %q route %q", row.Status, row.CodexRoute)

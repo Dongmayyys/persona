@@ -2905,6 +2905,21 @@ had the chat, so it opened, asked again and was refused again: 300 requests a se
 that, but each list set it back. The test of it had a hub whose list lacks the chat, so it passed. Give such a test a hub that
 answers everything else as a real one does, and count the requests in the built app as well.
 
+A review then asked for random orders (#51690). The order it was worried about was right already, but within 150 seeds the model had one
+that nobody had thought of: a wait of "three changes at most" ran out while the hub had not answered at all. Count answers for
+such a limit, not events that happen to pass by. A failed read is no answer either: one function returned `undefined` for "none"
+and for "no idea", so three errors counted as three times none. Return the two apart. Let the made-up hub contradict itself, be
+late, have nothing and lose answers in every way a read can fail, run some thousand seeds once, and check that the model fails
+when each rule is taken out (`bot-blocked.refused.model.test.ts`).
+
+An answer can carry somebody else's failure (#51864). The hub gives 200 and an empty list when its own question to the manager
+failed, so telling answers from errors on the page was not enough. Before "none" is taken for an answer, follow it to where it is
+made, and see what else ends there.
+
+"Not while one is out" needs a note that somebody asked (#51935). A guard against a second read dropped the wish for it as well, and that
+was the last event there was. Keep one flag beside the read, look at it when the read is back, and test it with an event that
+nothing follows.
+
 ## Ask the list a row is drawn from, and let the newest read win (#50839)
 
 The hover card looked its row up in the whole list of Bots. By account each section reads by itself, so the whole list can
@@ -2913,3 +2928,8 @@ needs the list as well. The test had one list, where both are the same: give the
 
 One dialog guarded its own reads against a late answer, and a title kept on the side was written by every read, also those of
 another view. What more than one reader writes has to check the order itself, by when each read was asked.
+
+A list that skips a hint's read once it stands at the hint's revision must also skip it where the hint waits: at the
+window's end, and in the trailing read queued while a read was out (#53191). Those timers used to call `invalidate()`
+again with no hint, which reads as "something without a revision changed" and defeats the skip. Timers re-enter the
+scheduler, not the public entry that records what a caller asked for.

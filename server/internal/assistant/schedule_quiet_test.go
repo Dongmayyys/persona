@@ -39,12 +39,8 @@ func newQuietFixture(t *testing.T, s *Service, f *fakeHub, change func(*schedule
 		change(&task)
 	}
 	setTasks(s, task)
-	basis, err := s.schedule().TaskGrantBasis(context.Background(), task)
-	if err != nil {
-		t.Fatal(err)
-	}
 	now := time.Now()
-	s.schedule().NoteRound("server", task.RunSessionID, task.ID, basis, now)
+	s.schedule().NoteRound("server", task.RunSessionID, task.ID, task.ConfigBasis(), now)
 	working := proto.Session{SessionID: task.RunSessionID, MachineID: "server", Assistant: true, Status: proto.StatusWorking, Rev: 6, UpdatedAt: now}
 	f.setSessions("server", working)
 	return &quietFixture{s: s, f: f, task: task,
@@ -317,11 +313,11 @@ func TestScheduleRunQuietWatcherRecordsTheRun(t *testing.T) {
 					}
 				})
 				s.schedule().SetTurnPoll(time.Second)
-				s.runRetry = time.Minute
+				s.schedule().SchedState().RunRetry = time.Minute
 				x := newQuietFixture(t, s, f, func(task *schedule.Task) {
 					if c.closedState != "" {
 						task.TodoID = "closed"
-						putTodo(s, Todo{ID: task.TodoID, DoneAt: new(time.Now()), Supervision: &Supervision{Supervisor: "previous", State: c.closedState}})
+						putTodo(s, todobook.Todo{ID: task.TodoID, DoneAt: new(time.Now()), Supervision: &todobook.Supervision{Supervisor: "previous", State: c.closedState}})
 					}
 				})
 				if c.quiet {
@@ -364,10 +360,10 @@ func TestScheduleRunQuietWatcherRecordsTheRun(t *testing.T) {
 				if status != c.want || got.Quiet && got.Summary != "CI on main passed" {
 					t.Fatalf("recorded %s (%+v), want %s", status, got, c.want)
 				}
-				if len(s.relays.st.Later["previous"]) != 0 {
+				if len(laterFor(s, "previous")) != 0 {
 					t.Fatal("a closed task received the failure in addition to the main conversation")
 				}
-				if kept := s.relays.st.Later["main-1"]; len(kept) != c.kept || c.kept > 0 && !strings.Contains(kept[0].Text, "task=rt_ci") {
+				if kept := laterFor(s, "main-1"); len(kept) != c.kept || c.kept > 0 && !strings.Contains(kept[0].Text, "task=rt_ci") {
 					t.Fatalf("the main conversation kept %+v, want %d", kept, c.kept)
 				}
 			})
@@ -424,4 +420,11 @@ func runByID(t *testing.T, s *Service, id string) schedule.ScheduleRun {
 	}
 	t.Fatalf("no run %s", id)
 	return schedule.ScheduleRun{}
+}
+
+func endWatchers(t *testing.T) {
+	t.Cleanup(func() {
+		<-time.After(schedule.RunWatchTimeout + time.Hour)
+		synctest.Wait()
+	})
 }

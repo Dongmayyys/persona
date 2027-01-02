@@ -62,6 +62,7 @@ import persona.core.domain.answer.*
 import persona.core.domain.plainMarkdown
 import persona.core.domain.tasks.SessionReviewPresentation
 import persona.core.domain.views.AssistantFences
+import persona.feature.chat.policy.ApprovalPolicy
 import java.time.Duration
 import java.time.Instant
 import kotlinx.coroutines.delay
@@ -279,8 +280,11 @@ internal fun Interaction.toDecisionKind(): DecisionKind = when (kind) {
     else -> DecisionKind.Other
 }
 
-internal fun Interaction.isLocalDiscard(blocked: String?): Boolean =
-    (blocked == null || !isManagerWorkCard) && (blocked != null || (kind == "question" && canCancel != true))
+internal fun Interaction.isLocalDiscard(blocked: String?): Boolean {
+    val local = (blocked == null || !isManagerWorkCard) && (blocked != null || (kind == "question" && canCancel != true))
+    if (persona.core.data.ProjectionAdapters.enabled && blocked == null) persona.core.data.ProjectionAdapters.cardActions(this, local)
+    return local
+}
 
 @Composable
 private fun Interaction.cardTitle(): String = when {
@@ -376,6 +380,9 @@ internal fun InteractionForm(
         }
         if (stoppedWork && !interaction.stoppedWorkAnswerAllowed(action, value)) return
         val result = AnswerBuilder.build(interaction, action, value, context)
+        if (persona.core.data.ProjectionAdapters.enabled && interaction.kind == "question") {
+            persona.core.data.ProjectionAdapters.answerStep(interaction, action, value, context, result)
+        }
         if (!result.allowed || (stoppedWork && !interaction.stoppedWorkResultAllowed(result))) return
         if (result.resolution == null) update(result.draft)
         else { password = ""; fieldValues = emptyMap(); onAnswer(action, result.draft, planRead) }
@@ -495,6 +502,7 @@ internal fun InteractionForm(
                 PermissionVoiceLintBanner(interaction, draft, update, editable && !supervisorHeld)
                 PermissionRequestSummary(interaction)
                 OutboundPreviewBlock(interaction, expandState = outboundPreviewState)
+                if (!supervisorHeld) PermissionFieldsOutboundBody(interaction)
                 PermissionApprovalSummaryLine(interaction)
                 if (!supervisorHeld) PermissionSenderPicker(interaction, draft, update, editable)
                 if (!supervisorHeld && !interaction.hasFieldsForm) PermissionEditableTextSection(interaction, draft, update, editable)

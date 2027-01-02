@@ -7,8 +7,12 @@ import type { Plugin } from "vite";
 /**
  * The test workers' environment for Node's compile cache (src/test-compile-cache.ts): a directory under
  * node_modules/.cache, or the one the caller already chose. NODE_DISABLE_COMPILE_CACHE=1 still turns it off.
+ *
+ * Not in CI: a shard begins without the cache and never writes it, and every new worker would still create the folder
+ * first, which can wait for tens of seconds on a busy host (#52631).
  */
 export function testCompileCacheEnv(env: Record<string, string | undefined> = process.env): Record<string, string> {
+  if (env.CI && !env.NODE_COMPILE_CACHE) return {};
   return { NODE_COMPILE_CACHE: env.NODE_COMPILE_CACHE || fileURLToPath(new URL("./node_modules/.cache/node-compile-cache", import.meta.url)) };
 }
 
@@ -207,6 +211,18 @@ export class WeightedShardSequencer {
   }
 }
 
+export function parseConfiguredWorkers(value: string | undefined): number | undefined {
+  if (value === undefined || value === "") return undefined;
+  if (!/^[1-9]\d*$/.test(value)) {
+    throw new Error(`PERSONA_WEB_VITEST_MAX_WORKERS must be a positive integer; got ${JSON.stringify(value)}`);
+  }
+  const n = Number(value);
+  if (!Number.isSafeInteger(n)) {
+    throw new Error(`PERSONA_WEB_VITEST_MAX_WORKERS must be a safe positive integer; got ${JSON.stringify(value)}`);
+  }
+  return n;
+}
+
 export const testWorkerLimit = (
   parallelism?: number,
   env: Record<string, string | undefined> = process.env,
@@ -214,7 +230,9 @@ export const testWorkerLimit = (
   name: "persona-test-worker-limit",
   config(config) {
     const patch: { maxWorkers?: number | string; sequence?: { sequencer: typeof WeightedShardSequencer } } = {};
-    if (config.test?.maxWorkers === undefined) patch.maxWorkers = testWorkers(parallelism);
+    if (config.test?.maxWorkers === undefined) {
+      patch.maxWorkers = testWorkers(parallelism, parseConfiguredWorkers(env.PERSONA_WEB_VITEST_MAX_WORKERS));
+    }
     if (config.test?.sequence?.sequencer === undefined && env.PERSONA_WEB_TEST_SHARD) {
       patch.sequence = { sequencer: WeightedShardSequencer };
     }

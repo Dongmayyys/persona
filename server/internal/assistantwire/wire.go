@@ -247,7 +247,9 @@ type Placement struct {
 	// NodeUpdateHandoffGraceSeconds bounds natural-idle update waits before new headless turns are refused (default 60).
 	NodeUpdateHandoffGraceSeconds *int `json:"node_update_handoff_grace_seconds,omitempty"`
 	// InfoTagExitTimeoutSeconds bounds the synchronous info.tag classification of text on its way out (a push, a
-	// send, a card), in seconds. Nil keeps the built-in default (3). The short-budget threshold is 10s of remaining
+	// send, a card), in seconds. Nil keeps the built-in default (3). KB writes (kb_update/kb_relations) use a
+	// separate 15s floor; an explicit value above it raises the KB budget, while a smaller one does not shrink it.
+	// The short-budget threshold is 10s of remaining
 	// deadline: the default stays under it, so a deadline is a best-effort timeout_fallback exempt from failure and
 	// circuit accounting; raising the budget to around or above 10s moves timeouts onto the normal failure ledger.
 	InfoTagExitTimeoutSeconds *int `json:"info_tag_exit_timeout_seconds,omitempty"`
@@ -270,6 +272,10 @@ type DeviceCall struct {
 	Method          string                             `json:"method"`
 	Params          json.RawMessage                    `json:"params,omitempty"`
 	ShareDelegation *devicewire.ShareDelegationRequest `json:"share_delegation,omitempty"`
+	// Backfill (session.items only): explicitly marks a low-priority background history backfill read
+	// (search indexing, background durable-history sync) so the hub and owning manager yield it to
+	// interactive foreground reads on the same target machine. Omitted (false) defaults to foreground.
+	Backfill bool `json:"backfill,omitempty"`
 }
 
 // The machine methods the assistant calls. The node's own methods go to the machine's node as they are; the hub
@@ -369,6 +375,13 @@ type ClientApp struct {
 	OS             string    `json:"os,omitempty"` // "iOS 26.1"
 	Simulator      bool      `json:"simulator,omitempty"`
 	SeenAt         time.Time `json:"seen_at"` // its last client_hello
+}
+
+// DevicesListReply is the hub's response to DeviceDevicesList (devices.list).
+type DevicesListReply struct {
+	Devices     []Device    `json:"devices"`
+	PhoneOnline bool        `json:"phone_online"`
+	Apps        []ClientApp `json:"apps"`
 }
 
 // ErrNoDevice: the hub has no machine by the id a DeviceCall gave.

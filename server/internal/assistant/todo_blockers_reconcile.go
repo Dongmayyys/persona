@@ -12,6 +12,7 @@ import (
 	"weak"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
@@ -178,16 +179,9 @@ func (b todoBlockerBindings) write(ctx context.Context, st topology.Edges, id st
 		return err
 	}
 	if after != nil {
-		return bindLegacyAfter(ctx, st, id, *after)
+		return todobook.BindLegacyAfter(ctx, st, id, *after)
 	}
 	return nil
-}
-
-func bindLegacyAfter(ctx context.Context, st topology.Edges, id string, after []string) error {
-	if st == nil {
-		return nil
-	}
-	return topology.SetAfter(ctx, st, id, after, newTodoBlockerID)
 }
 
 // ReconcileTodoBlockers performs a pull-based reconciliation of persisted active blockers under todos_v2 (#16099).
@@ -305,7 +299,7 @@ func (s *Service) observeBlockerRows(ctx context.Context, st todoBlockerStore, t
 	summary.failedDependents = s.failedTodoDependents(remaining)
 	var wakes []todoBlockerWake
 	for _, last := range lastByTodo {
-		ready, err := s.blockerUnblockStillHolds(ctx, superviseSignal{Todo: last.TodoID, Key: topology.ResolutionKey(last)})
+		ready, err := s.blockerUnblockStillHolds(ctx, supervisequeue.Signal{Todo: last.TodoID, Key: topology.ResolutionKey(last)})
 		writeErr = errors.Join(writeErr, err)
 		if ready {
 			summary.UnblockedTodoIDs = append(summary.UnblockedTodoIDs, last.TodoID)
@@ -329,7 +323,7 @@ func (s *Service) blockerObservation(ctx context.Context, edge db.TodoBlockerRow
 		}
 		ready := dep.DoneAt != nil
 		if edge.LegacyAfter {
-			downstream, _ := s.todoNow(edge.TodoID)
+			downstream, _ := s.book().Now(edge.TodoID)
 			if s.hasRequestGate(downstream.PartOf) {
 				ready = s.requestPrerequisiteAccepted(ctx, dep, downstream.PartOf)
 			} else {
@@ -341,7 +335,7 @@ func (s *Service) blockerObservation(ctx context.Context, edge db.TodoBlockerRow
 			}
 		}
 		if ready {
-			row := todoRowOf(dep)
+			row := todobook.RowFromTodo(dep)
 			return at, &row, nil
 		}
 	case topology.PRMerged:
@@ -356,8 +350,8 @@ func (s *Service) blockerObservation(ctx context.Context, edge db.TodoBlockerRow
 	return time.Time{}, nil, nil
 }
 
-func (s *Service) todoBlockerPrerequisite(id string) (Todo, bool) {
-	todo, ok := s.todoNow(id)
+func (s *Service) todoBlockerPrerequisite(id string) (todobook.Todo, bool) {
+	todo, ok := s.book().Now(id)
 	return todo, ok && todo.StartError == "" && !todo.Cancelled()
 }
 
@@ -381,7 +375,7 @@ func (s *Service) observeBlocker(ctx context.Context, edge db.TodoBlockerRow, at
 }
 
 // collectUpstreamPRURLs gathers deduplicated upstream PR URLs observed on prerequisite to-dos and resolved
-// external_pr blockers so sigTodoReady wakeups immediately expose upstream deliverable links.
+// external_pr blockers so supervisequeue.SigTodoReady wakeups immediately expose upstream deliverable links.
 func (s *Service) collectUpstreamPRURLs(ctx context.Context, todoID string, extraPRs []string) []string {
 	seen := make(map[string]struct{})
 	var out []string
@@ -410,7 +404,7 @@ func (s *Service) collectUpstreamPRURLs(ctx context.Context, todoID string, extr
 			return
 		}
 		seenDep[depID] = struct{}{}
-		dep, ok := s.todoNow(depID)
+		dep, ok := s.book().Now(depID)
 		if !ok {
 			return
 		}
@@ -486,14 +480,14 @@ func (s *Service) replayTodoBlockerWakes(ctx context.Context, st todoBlockerRece
 // The live After path and the blocker path use the same todo_ready key when both apply.
 func (s *Service) queueTodoBlockerWake(ctx context.Context, wake todoBlockerWake) (bool, error) {
 	last := wake.last
-	todo, ok := s.todoNow(last.TodoID)
+	todo, ok := s.book().Now(last.TodoID)
 	if !ok {
 		return false, nil // the row can be committed just before it enters the local to-do book
 	}
 	if todo.DoneAt != nil || todo.Cancelled() {
 		return true, nil
 	}
-	unblocked := superviseSignal{Todo: todo.ID, Kind: sigBlockersUnblocked, Key: topology.ResolutionKey(last)}
+	unblocked := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigBlockersUnblocked, Key: topology.ResolutionKey(last)}
 	ready, err := s.blockerUnblockStillHolds(ctx, unblocked)
 	if !ready || err != nil {
 		return err == nil, err // an obsolete or intermediate transition owes no wake
@@ -506,9 +500,9 @@ func (s *Service) queueTodoBlockerWake(ctx context.Context, wake todoBlockerWake
 		return true, nil
 	}
 	if g.Kind == "" {
-		g = superviseSignal{
+		g = supervisequeue.Signal{
 			Todo:       todo.ID,
-			Kind:       sigBlockersUnblocked,
+			Kind:       supervisequeue.SigBlockersUnblocked,
 			Key:        unblocked.Key,
 			To:         s.todoReadySupervisor(ctx, s.settings(ctx), todo),
 			BlockerPRs: s.collectUpstreamPRURLs(ctx, todo.ID, nil),
@@ -532,9 +526,9 @@ func (s *Service) queueTodoBlockerWake(ctx context.Context, wake todoBlockerWake
 }
 
 // blockerUnblockStillHolds checks both the current wait and the persisted resolution that ended this round.
-func (s *Service) blockerUnblockStillHolds(ctx context.Context, g superviseSignal) (bool, error) {
+func (s *Service) blockerUnblockStillHolds(ctx context.Context, g supervisequeue.Signal) (bool, error) {
 	st := s.todoBlockerDB()
-	todo, ok := s.todoNow(g.Todo)
+	todo, ok := s.book().Now(g.Todo)
 	if st == nil || !ok || todo.DoneAt != nil || todo.Cancelled() {
 		return false, nil
 	}
@@ -560,13 +554,7 @@ func (s *Service) blockerUnblockStillHolds(ctx context.Context, g superviseSigna
 }
 
 func (s *Service) localBlockerPRFacts() map[string]todobook.BlockerPRFact {
-	return s.todos.localBlockerPRFacts()
-}
-
-func (b *todoBook) localBlockerPRFacts() map[string]todobook.BlockerPRFact {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.LocalBlockerFacts(b.todos)
+	return s.book().LocalBlockerPRFacts()
 }
 
 func (s *Service) fetchBlockerPRFact(ctx context.Context, targetRef string) (todobook.BlockerPRFact, bool) {

@@ -309,7 +309,7 @@ cannot use this owner path.
     log-<n>.log             # The files read since the last segment was written
 ```
 
-Beside the data directory, `kb-backups/kb-YYYYMMDDHHMMSS.tar.gz` are the backups taken before each history import run ("History import", "Backups").
+Beside the data directory, `kb-backups/kb-YYYYMMDDHHMMSS.tar.gz` are the history import recovery points ("History import", "Backups").
 
 ## Tags
 
@@ -378,9 +378,47 @@ Invalid values fall back to normal with an archive-lane warning.
 
 Heavy disk work also coordinates with host tools that load the same disk, such as a scheduled backup of the data directory (#39909).
 Before it touches the disk, it takes the data directory's heavy-disk lock (`<data dir>/.heavy-disk.lock`, or the path in
-`PERSONA_HEAVY_DISK_LOCK`) with `flock(2)` `LOCK_EX | LOCK_NB`. This covers the one-time open maintenance, the archive lane's
-full-archive scan (compression, project rewrites, finished projects), recording retention, the daily prune, the index lane and the
-`kb/stats` entry-count scan and disk walk. A host tool takes the same lock on the same file. Persona never truncates, renames, recreates or removes the file,
+`PERSONA_HEAVY_DISK_LOCK`) with `flock(2)` `LOCK_EX | LOCK_NB`. Compression and project upkeep use admission followed by
+separate disk phases: context-aware candidate scans and local publication reacquire the lock without waiting, with a five-second
+cooperative budget. Prompt preparation, model calls, project busy queries, deduplication, Moments linking and remote index callbacks
+hold no disk claim. Project calls retain their six-minute model budget; chat compression retains three minutes, deduplication two
+minutes and Moments linking three minutes. Person-note index mirrors are collected immediately after each local note write and published after disk and mutation locks end, even if the later chat write fails or is rejected; derived person scores use the same cancelable index path. Disk admission errors, including a phase deadline with a healthy parent context, leave project refresh due without model-failure backoff. Mid-phase host contention emits the same deduplicated `reason=lock_held` yield log as admission.
+
+Caller cancellation propagates to each model call and the project busy query (at most
+five seconds). Project and chat index publication also carries the caller context with a five-second cap per index call.
+Chat publication ends the disk phase and cancels its timer before derived work; queued index snapshots run only after
+its apply/chat and purge-policy locks are released, so a slow mirror does not block live message ingestion.
+Scan cancellation and deadlines retain their disk-phase classification. Candidate scans retain an in-memory ID snapshot
+and next unread position across a phase deadline. Completed prefix candidates remain usable with a healthy caller;
+subsequent rounds resume at the unread tail, including when the prefix has no due work. A new cycle observes new IDs,
+and purge epoch changes discard the cursor. Project finishing independently reacquires a scan phase and a phase for
+each local status publication, rereading current state under the metadata lock; host deferral stays due. A deferred chat commit stops further model calls
+in that round. Failed full scans emit deduplicated phase diagnostics and wait for the normal scan interval instead of
+immediately repeating the same full scan. A canceled project-busy query skips the project-finishing scan.
+
+A host job that wins the lock during inference defers publication: projects stay dirty, chat messages stay pending, and the scan
+stays due without a model-failure backoff. A project commit still compares the frozen metadata and evidence under the metadata lock;
+compression rereads live chat metadata under the apply/chat locks, preserving newly arrived messages. Atomic local writes already
+admitted finish together before observers run. The disk budget is cooperative: it is checked between scan files and before admitting
+a commit, and never unlocks underneath a filesystem operation already in the kernel. It is not a hard deadline for a stalled syscall.
+
+Startup maintenance rechecks host exclusion between every pass. Pure local startup passes retain their admitted cooperative session and the caller context until that pass completes;
+they have no five-second phase deadline, since an interrupted one-time full scan has no resumable cursor. Compression
+retag/backoff maintenance takes disk phases; mixed startup passes release admission before index callbacks.
+Opt-in ContextBackend notifications from these local writes are queued through the existing store deferral mechanism.
+Compression, project commits, pure startup passes and local disk steps flush SPI callbacks only after disk claims and
+mutation locks release. Context-aware mutations capture their caller context on each queued event, with a fresh
+five-second budget per backend call. Legacy queued events use an independent background context with the same cap;
+the final flusher never applies its context to another writer's events. Direct legacy callbacks keep their existing
+context behavior. BlobCodec reads and sealed writes remain on the local
+persistence paths, including compression and project summary publication.
+Recording retention and the daily prune check host exclusion before admission, then release the claim: these mixed
+operations contain index or provider callbacks and use their existing store mutation locks for consistency. Admission
+is not a reservation for their entire run; host work can begin after admission. Derived person-file updates still use
+store mutation locks after the primary chat disk phase; splitting retention and derived writes into smaller publication
+units remains follow-up work and is not claimed as complete disk exclusion. The pure disk index lane, summary receipt scan and
+`kb/stats` entry-count scan and disk walk continue to hold their cooperative sessions and release at yield boundaries. A host tool
+takes the same lock on the same file. Persona never truncates, renames, recreates or removes the file,
 and never changes its mode, because both sides must lock the same inode; an existing read-only file owned by the same user is enough.
 Taking the lock never waits. When another process holds it, the step stays due, logs one
 `kb: heavy-disk: step=<step> action=yield reason=lock_held` line, and retries in a later round. The index update, count scan and disk walk give
@@ -466,6 +504,11 @@ the failure times and notice receipt in `assistant.kb_outage` so they survive a 
      history, and a single minute longer than one call its newest part, as before. A compression that loses the race with
      messages archived while it runs leaves them pending and is due again once the chat is quiet or 50 more came
      (`compress_raced`), not at every round of a burst; duplicates removed later take their count off it too.
+   - Explicit project refreshes go first. Among automatic refreshes, projects waiting at least two rewrite cooldowns
+     go ahead of the others, longest wait first (#52590). With a zero cooldown, the priority threshold remains
+     eight hours (twice the default cooldown). The wait starts at the last rewrite. For a first rewrite, it starts at creation
+     or, if missing, the last update. A project with no recorded times is immediately overdue. The remaining projects
+     follow relevance. Reusing an unchanged summary leaves the model call available for the next project in the same round.
    - A project rewritten less than `project_cooldown` (4h) ago stays dirty; every mark inside the window is one rewrite at its end.
      `rewritten_at` in its `meta.json` keeps the cooldown across restarts, as `dirty` keeps the mark. A `kb_update` (or
      `PUT /api/v1/kb/projects/{id}`) with `refresh: true`, the owner's request (the assistant asks on their behalf), sets
@@ -951,6 +994,22 @@ The owner's `slow` request remains in the existing status file. Its two hours st
 authorized connector read. The program applies the slow variant of the configured profile.
 Set `media: false` to skip attachment downloads for the source.
 
+For a self-hosted source with short-lived cursors, the existing advanced
+`kb.history.sources.<source>` settings accept `very_slow_rest_seconds` as a ceiling
+on the profile's rest after a very slow call. For example, `120` caps a steady
+profile's fifteen-minute rest at two minutes. Omitted or zero keeps the profile's
+default; negative values are rejected and values above 1800 are clamped to 1800
+before duration conversion. The ceiling never lengthens a shorter local rest.
+It applies to both pacing tracks and refreshes at the next gate. It does not
+shorten source-requested pauses or change any remote default without an explicit
+source override. Remove the override or set it to zero to restore the default.
+The ceiling also bounds the extra rest after a second coded read timeout. Before
+sharing a positive override, the host uses a source-free `probe_rest_limit`
+capability request on the version-2 history bridge. An older program that rejects
+the probe receives no new setting: only that source waits with the existing
+extension-update hint, while sources without the override can still run. Standard
+version-2 probes and zero/default source settings retain their previous bytes.
+
 #### Errors and stops
 
 A chat-specific refusal ends that chat. A missing conversation becomes unreadable. A deferred chat
@@ -970,10 +1029,27 @@ The import holds `history/run.lock` for a round. It honors a prior manager's lea
 The log records call counts, timings, result codes and control events in `history/log-YYYY-MM-DD.jsonl`.
 The status tool and supervised jobs read the same plan, STOP and per-chat checkpoints. Source pauses
 and historical pace records remain in `history/status.json`. Unknown fields survive updates.
+Empty or invalid known timestamp fields fall back to zero time when status is
+read and are repaired on the next successful status update. Valid timestamps,
+counters, control markers and unknown fields survive. Warnings contain only a
+repair count; source content and invalid timestamp values are never logged.
+If either endpoint of a saved quiet interval is invalid or missing, the whole
+interval is discarded. Display-field damage is recoverable per field; corrupt
+source control rows are isolated without clearing healthy source status or
+writing a global STOP. Opaque malformed source rows survive another source's write.
+Malformed file JSON remains an error. Malformed source control records remain
+unavailable for that source rather than silently discarding its control markers.
 
 #### Backups
 
-The import rewrites day files, so once per active import round before the first authorized read the data directory is archived to `<parent of the data directory>/kb-backups/kb-YYYYMMDDHHMMSS.tar.gz`
+The import rewrites day files, so before the first authorized read each active
+round requires a recovery point. A complete nonempty backup no older than six
+hours can be reused, including after a restart. Reuse verifies the tar stream,
+expected data-directory prefix and gzip checksum/trailer, without walking the
+live data directory or recompressing it. The window is measured from the UTC
+filename timestamp and is never extended by reuse. Future-dated, temporary,
+linked, empty, truncated or corrupt archives cannot satisfy this check. Without
+a reusable recovery point, the data directory is archived to `<parent of the data directory>/kb-backups/kb-YYYYMMDDHHMMSS.tar.gz`
 (UTC; written to a temporary name and renamed; the file 0600, the directory 0700). Every `attachments/` directory is left out (never rewritten by the import, and possibly tens
 of gigabytes), and so are the search index (`.search/`: built again from the files wherever they are restored), the lock files and anything that is not a regular file or a directory. A data directory that is a link is archived where it leads, and a
 backup that would hold no file fails (the import's own plan is there at least), so an empty archive never counts as one of the three. If the backup fails, the run does not
@@ -1158,7 +1234,7 @@ live snapshot kept repeating them (#9427). State is the source's fact, so it com
 - **The chat's state.** A connector may report a chat's `state` (`open`, `merged`, `closed`) and `state_at` with any batch (`kbwire.SourceChat`, the extension schema's
   `ConnectorArchiveChat`). `Ingest` keeps them in the chat's `meta.json` (`state`, `state_at`), also from a batch without new lines, and only for a chat it already has.
   A change marks the chat's projects dirty, so they are rewritten. It is not the owner's `done` flag, and the selection does not read it.
-- **GitHub** (`server/extensions/github/archive_state.go`) sends every thread it reads with its state. A change since the state it last sent (the cursor keeps the ended ones per thread,
+- **GitHub** (`extensions/github/internal/archive/archive_state.go`) sends every thread it reads with its state. A change since the state it last sent (the cursor keeps the ended ones per thread,
   forgotten with the thread after 90 days) adds one system line, merged at the merge time, closed at the close time, reopened at the thread's update. The line's ID is the state and
   its time (`state-merged-<unix>`), so a replay or a cursor that starts over adds it once. The line is what compression reads, so the chat's summary follows. A cursor from before
   states were sent reads each thread it knows once (`recheck`, one request each, paused while the quota is low), so pull requests merged before then are recorded too.
@@ -1568,7 +1644,7 @@ original update behavior.
 - Historical associations and summaries remain on disk; linked-entity rosters and project deduplication member counts omit ignored/self accounts without deleting those records. `kb.list` for people omits ignored accounts before ranking and pagination, so totals and offsets count only listed people; self accounts remain listed. Ignored accounts can still be explicitly read by ID with `kb.get` and corrected with `kb.update`. This does not synchronize `self` into the separate encrypted `kb.owner` record.
 - Manual writes lock fields touched by default, including person `note` and `status`, summaries, project descriptions and associations. Background writes reread current protected fields at write time so corrections made during a model call cannot be overwritten by stale objects.
 - `lock: false` adds no locks in this update, letting extensions choose continued background maintenance; it does not remove existing locks. Legacy `locked` tag protection remains effective.
-- `remove_people`, `remove_chats`, `remove_projects`, `remove_aliases` remove associations or project aliases, not entities. A batch adds first then removes, so removal wins; existing reverse associations are removed too. `remove_aliases` applies to projects. The user's removals also keep that one link out of automatic writes ("Removed links" below).
+- `remove_people`, `remove_chats`, `remove_projects`, `remove_aliases`, `remove_dirs` remove associations, project aliases or project code directories, not entities. A batch adds first then removes, so removal wins; existing reverse associations are removed too. `remove_aliases` and `remove_dirs` apply to projects. `dirs` entries are `<machine>:<path>` in the machine's own path syntax, stored cleaned (`kb/project_dirs.go`): an entry naming no directory is left out, and `remove_dirs` takes one off however it is written (a trailing slash, `C:/` for `C:\`, Windows case), on the machine it names only. Without a machine, `C:\code`, `c:\code` and `C:/code` are Windows paths, while `c:/code` is `/code` on a machine named `c`. The user's removals also keep that one link out of automatic writes ("Removed links" below).
 - Automatic deduplication skips manually protected projects and associations. Explicit merging retains existing merge precedence, updates locked reverse associations and concatenates both pinned values; the source remains a merged record with its original protected metadata readable.
 
 For example, remove a project member while recording a confirmed fact:
@@ -1690,7 +1766,7 @@ Every write path (`kb.update`, HTTP `PUT`, the assistant's `kb_update`) takes on
 
 | Kind | Also takes |
 | --- | --- |
-| projects | `name`, `project_kind`, `status`, `goal`, `my_role`, `note`, `summary`, `log` (with `source`), `aliases` / `remove_aliases`, `chats` / `remove_chats`, `people` / `remove_people`, `dirs`, `merge_into`; on the user's paths also `parent`, `milestone`, `milestones` ("Project parents and milestones") |
+| projects | `name`, `project_kind`, `status`, `goal`, `my_role`, `note`, `summary`, `log` (with `source`), `aliases` / `remove_aliases`, `chats` / `remove_chats`, `people` / `remove_people`, `dirs` / `remove_dirs`, `merge_into`; on the user's paths also `parent`, `milestone`, `milestones` ("Project parents and milestones") |
 | chats | `name`, `summary`, `projects` / `remove_projects`, `remove_people` |
 | people | `note`, `status`, `profile`, `projects` / `remove_projects`, `remove_chats` |
 | docs, meetings, events | `note`, `projects` / `remove_projects` |
@@ -1755,10 +1831,16 @@ An extension that curates (a daily and weekly pass: triage, sourced summaries, d
 
 ### Placing Agent sessions in projects (#19980)
 
-By default an Agent session belongs to the projects whose code directories (`dirs`) hold its working directory. That
-cannot tell sessions apart when many of them run in one directory for unrelated matters: all of them land in the one
-project that owns the directory. An extension that can tell what a session works on (from its content, a to-do, a
-ticket) says so with a **placement**:
+By default an Agent session belongs to the projects whose code directories (`dirs`) hold its working directory. A
+directory above one Persona keeps for itself, such as the home directory above `~/.persona`, does not reach into it:
+neither the state directory (`~/.persona`, or the `PERSONA_HOME` configured on the knowledge base's computer, with the
+assistant's, the tracks' and the managers' directories), nor the knowledge base, nor `task-workspaces/` and to-do
+folders (`scratch/todo_…`) under another work root (`PERSONA_WORK_DIR`). Only an entry at or below such a directory
+holds what runs there.
+
+That default cannot tell sessions apart when many of them run in one directory for unrelated matters: all of them land
+in the one project that owns the directory. An extension that can tell what a session works on (from its content, a
+to-do, a ticket) says so with a **placement**:
 
 - `PUT /api/v1/kb/agent-projects/<machine>~<session>` with `{"projects": [...]}` (scope `kb.write`) names the projects,
   each by slug, else by name or alias the way every other reference to a project is resolved (a name beats an alias,
@@ -2273,6 +2355,32 @@ read from disk):
 At 396,000 lines (36,000 day files): cold Find 0.25 s → 0.15 s for a rare or absent word and unchanged, 0.27 s, for a word on every line (a chat
 has 18 days there, fewer than the first round reads); `kb_search` for an absent word 0.74 s → 0.10 s; the first index takes 2 s and 27 MB. With
 the one repeated line the benchmarks used before, the 4M index is 22 MB and builds in 14 s: measure an index on text that varies.
+
+## Optional storage and context SPIs (`BlobCodec` and `ContextBackend`)
+
+Local plaintext Markdown and JSON files under `~/.persona/data` (with the PostgreSQL index) remain the sole default
+source of truth for self-hosted Persona installations. `server/internal/kbwire` and `server/internal/kb` expose two
+minimal, domain-neutral, disabled-by-default Go interfaces for deployments that want opt-in storage-layer envelope
+codecs or external context indexing without embedding vendor SDKs in Persona Core:
+
+- **`BlobCodec` (`WithBlobCodec`, `Store.SetBlobCodec`)**: defines `Seal(ctx, scope, aad, plaintext)` and `Open(ctx, scope, aad, ciphertext)`
+  with opaque `KeyScope` tags (`ScopePersonal = "personal"` and `SharedKeyScope(groupID)` producing `"shared:<group_id>"`).
+  The default `IdentityBlobCodec` (and an unset `nil` codec) keeps the unchanged plaintext fast path with zero extra
+  allocation or format change. Use `NewStoreWithOptions` or `OpenReadOnlyWithOptions` with `WithBlobCodec` so startup
+  ingest/recording recovery and read-only metadata validation use the codec from the start, and
+  `Store.SearchAgentBackground` or `SearchAgentBackgroundWithOptions` when searching background excerpts in a sealed
+  archive. When configured, core entity metadata (`meta.json`, `<id>.json`) and summaries (`summary.md`) are sealed
+  before atomic temp-file replacement and opened on read with deterministic AAD (`kb/v1/<kind>/<id>/<file>`). Any
+  `Seal` or `Open` error fails closed without corrupting or overwriting existing files.
+- **`ContextBackend` (`WithContextBackend`, `Store.SetContextBackend`, `Store.SearchExternalContext`)**: defines
+  post-commit mutation callbacks (`PutEntity(ctx, EntityEnvelope)` and `DeleteEntity(ctx, EntityRef)`) and federated
+  external retrieval (`SearchContext(ctx, ContextQuery)` returning `[]ContextHit`), with closed `ContextEntityKind`
+  values, per-kind `ContextEntityID` validation (`ParseEntityRef`, `ContextQuery.Validate`), and `NoopContextBackend`
+  (and unset `nil`) as the zero-overhead default. All `PutEntity` and `DeleteEntity` callbacks run strictly *after*
+  local atomic file commits and *after* every `Store` lock (including outer `applyMu`, `ingestMu`, `chatMu`, `personMu`,
+  `topicMu`, `docMu`, and `recMu`) has been released, so external backends cannot deadlock re-entrant reads/writes or
+  affect local crash recovery; callback errors never roll back committed local files and can be observed via
+  `Store.SetContextBackendErrorHandler`.
 
 ## Pages (checked with real data 2026-10-31)
 

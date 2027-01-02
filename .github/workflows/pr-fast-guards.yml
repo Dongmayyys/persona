@@ -98,6 +98,7 @@ jobs:
           paths = (Path(sys.argv[1]) / "paths").read_bytes().split(b"\0")
           cross_cutting_prefixes = (
               b"server/",
+              b"extensions/imessage/",
               b"schema/",
               b"sdk/go/",
               b"sdk/ts/",
@@ -115,7 +116,7 @@ jobs:
               b"scripts/ci/archguard_delta.py",
               b".github/workflows/pr-fast-guards.yml",
           }
-          if any(p.startswith((b"server/", b"schema/")) for p in paths):
+          if any(p.startswith((b"server/", b"schema/", b"extensions/imessage/")) for p in paths):
               print("archguard=true")
           if any(p.startswith(cross_cutting_prefixes) or p in cross_cutting_files for p in paths):
               print("cross_cutting=true")
@@ -380,6 +381,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             server
+            extensions/imessage
             sdk/go
             sdk/ts/src
             schema
@@ -410,7 +412,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/go-build
-          key: server-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-build-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-${{ hashFiles('server/**/*.go', 'sdk/go/**/*.go') }}
+          key: server-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-build-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-${{ github.sha }}
           restore-keys: |
             server-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-build-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-
             server-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-core-other-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-

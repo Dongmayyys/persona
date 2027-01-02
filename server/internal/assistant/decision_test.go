@@ -15,11 +15,12 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"pgregory.net/rapid"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -260,7 +261,7 @@ func TestDeployedTurnDoesNotReplaceADecision(t *testing.T) {
 type verifyRace struct {
 	starts, ends             int
 	owner, bot, early, fails bool
-	read                     *Supervision
+	read                     *todobook.Supervision
 }
 
 // Whatever the order, the owner is left with the question, and with one live card of it where there is a bot (#3804, #41890).
@@ -324,15 +325,15 @@ func (c verifyRace) check(t *testing.T, fatalf func(string, ...any)) {
 
 func TestAQuestionStandsWheneverAPleaseVerifyEnds(t *testing.T) {
 	needsLarkLayer(t)
-	park := &Supervision{Reviews: []TaskReview{{Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkOwnerPriority}}} // #9564
-	check := &Supervision{State: todobook.ReviewUserCheck, Reviews: []TaskReview{{Verdict: todobook.ReviewAccepted, UserCheck: true}}}
+	park := &todobook.Supervision{Reviews: []todobook.TaskReview{{Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkOwnerPriority}}} // #9564
+	check := &todobook.Supervision{State: todobook.ReviewUserCheck, Reviews: []todobook.TaskReview{{Verdict: todobook.ReviewAccepted, UserCheck: true}}}
 	for i, c := range []verifyRace{{ends: 1, bot: true}, {ends: 1, bot: true, owner: true}, {ends: 1, bot: true, fails: true}, {ends: 1, bot: true, owner: true, read: check},
 		{ends: 2, bot: true, read: park}, {starts: 2, ends: 2, bot: true, read: park}} { // each lost the question once
 		t.Run(fmt.Sprint(i), func(t *testing.T) { c.check(t, t.Fatalf) })
 	}
 	rapid.Check(t, func(rt *rapid.T) {
 		c := verifyRace{starts: rapid.IntRange(0, 2).Draw(rt, "starts"), owner: rapid.Bool().Draw(rt, "owner"), bot: rapid.Bool().Draw(rt, "bot"),
-			early: rapid.Bool().Draw(rt, "early"), fails: rapid.Bool().Draw(rt, "fails"), read: rapid.SampledFrom([]*Supervision{nil, park, check}).Draw(rt, "read")}
+			early: rapid.Bool().Draw(rt, "early"), fails: rapid.Bool().Draw(rt, "fails"), read: rapid.SampledFrom([]*todobook.Supervision{nil, park, check}).Draw(rt, "read")}
 		c.ends = rapid.IntRange(c.starts, 2).Draw(rt, "ends")
 		c.check(t, rt.Fatalf)
 	})
@@ -540,7 +541,7 @@ func TestIrreversibleDecisionWaitsForFreshReviewAfterRecheck(t *testing.T) {
 			t.Fatalf("%s: told before a day passed: %v", why, pendingKinds(s, todo.ID))
 		}
 		s.sweepDecisionDeadlines(now.Add(24*time.Hour + time.Minute))
-		if !signalled(s, f, todo.ID, sigRecheck, "已交回督办") || len(decidePushes(t, f)) != pushes {
+		if !signalled(s, f, todo.ID, supervisequeue.SigRecheck, "已交回督办") || len(decidePushes(t, f)) != pushes {
 			t.Fatalf("%s: no recheck after a day, or the owner was raised it before the supervisor looked", why)
 		}
 		if ask := listedAsk(t, s, todo.ID); ask != nil {
@@ -613,7 +614,7 @@ func TestOldDecisionGoesBackToItsSupervisorOnce(t *testing.T) {
 	forgetSignals(t, s)
 	s.sweepDecisionAges(day.Add(time.Minute))
 	s.sweepDecisionAges(day.Add(72 * time.Hour))
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigRecheck) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigRecheck) {
 		t.Fatalf("handed back twice: %v", got)
 	}
 	// Re-issued, it is a new decision with a day of its own.
@@ -641,9 +642,9 @@ func TestUndecidableTaskGoesBackToItsSupervisorOnce(t *testing.T) {
 		waitsForReview(t, s, f, todo.ID, "做完了，等你看。")
 		// As a hub from before #3804 left it: needs_user, the whole matter in the note.
 		old := time.Now().Add(-92 * time.Hour).UTC()
-		if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+		if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 			v.State = todobook.ReviewNeedsUser
-			v.Reviews = append(v.Reviews, TaskReview{At: old, Verdict: todobook.ReviewNeedsUser, Note: "草稿改动等用户看了再决定合不合"})
+			v.Reviews = append(v.Reviews, todobook.TaskReview{At: old, Verdict: todobook.ReviewNeedsUser, Note: "草稿改动等用户看了再决定合不合"})
 			return true
 		}); err != nil {
 			t.Fatal(err)
@@ -670,7 +671,7 @@ func TestUndecidableTaskGoesBackToItsSupervisorOnce(t *testing.T) {
 		forgetSignals(t, s)
 		s.superviseWatch(ctx, time.Now().Add(time.Hour))
 		s.superviseWatch(ctx, time.Now().Add(48*time.Hour))
-		if got := pendingKinds(s, todo.ID); slices.Contains(got, sigUndecidable) {
+		if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigUndecidable) {
 			t.Fatalf("%s: handed back twice: %v", tc.name, got)
 		}
 	}
@@ -681,7 +682,7 @@ func TestUndecidableTaskGoesBackToItsSupervisorOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.superviseWatch(context.Background(), time.Now().Add(72*time.Hour))
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigUndecidable) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigUndecidable) {
 		t.Fatalf("an answerable decision was handed back as undecidable: %v", got)
 	}
 }
@@ -887,7 +888,7 @@ func TestYouDecideHandsADecisionBackToTheSupervisor(t *testing.T) {
 	}
 	forgetSignals(t, s)
 	s.superviseWatch(context.Background(), time.Now().Add(time.Hour))
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigUndecidable) || slices.Contains(got, sigOwnerCannot) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigUndecidable) || slices.Contains(got, supervisequeue.SigOwnerCannot) {
 		t.Fatalf("told again: %v", got)
 	}
 	if _, err := reviewErr(s, todo.ID, rolloutDecision()); err == nil || askOf(s, todo.ID).Response != "decide_yourself" {
@@ -945,7 +946,7 @@ func TestNotWhatIAskedHoldsTheAgentsFollowUps(t *testing.T) {
 	if _, err := reviewErr(s, todo.ID, rolloutDecision()); err != nil {
 		t.Fatal(err)
 	}
-	if s.todos.followUpsHeld("box", "s1") {
+	if s.book().FollowUpsHeld("box", "s1") {
 		t.Fatal("held before the owner said anything")
 	}
 	sent, before := len(sentToAgent(f)), len(f.notices())
@@ -957,8 +958,8 @@ func TestNotWhatIAskedHoldsTheAgentsFollowUps(t *testing.T) {
 		!strings.Contains(n, "任务来历（hub 记的）") {
 		t.Fatalf("message:\n%s", n)
 	}
-	if len(sentToAgent(f)) != sent || listedAsk(t, s, todo.ID) != nil || !s.todos.followUpsHeld("box", "s1") {
-		t.Fatalf("after \"not what I asked\": to the agent %q, held %v", sentToAgent(f)[sent:], s.todos.followUpsHeld("box", "s1"))
+	if len(sentToAgent(f)) != sent || listedAsk(t, s, todo.ID) != nil || !s.book().FollowUpsHeld("box", "s1") {
+		t.Fatalf("after \"not what I asked\": to the agent %q, held %v", sentToAgent(f)[sent:], s.book().FollowUpsHeld("box", "s1"))
 	}
 	// The work manager's guard refuses to act on the agent meanwhile.
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone,
@@ -971,7 +972,7 @@ func TestNotWhatIAskedHoldsTheAgentsFollowUps(t *testing.T) {
 	if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": "rework", "note": "只修登录页，别动别的页面"}); err != nil {
 		t.Fatal(err)
 	}
-	if s.todos.followUpsHeld("box", "s1") {
+	if s.book().FollowUpsHeld("box", "s1") {
 		t.Fatal("still held after the supervisor's review")
 	}
 }
@@ -1017,7 +1018,7 @@ func TestExplainFirstKeepsTheDecision(t *testing.T) {
 // re-issues it, then "You decide", or the background again. The hub takes the second answer and ends the round, so
 // the supervisor has to hear it, though its stopped agent said nothing new in between (#6027).
 func TestTheOwnersSecondAnswerReachesTheSupervisor(t *testing.T) {
-	for response, says := range map[string]string{respondDecideYourself: "回的是「你来定」", respondExplainFirst: "回的是「先讲清背景」"} {
+	for response, says := range map[string]string{respondDecideYourself: "回的是「你来定」", todobook.RespondExplainFirst: "回的是「先讲清背景」"} {
 		t.Run(response, func(t *testing.T) {
 			s, f, todo := newSupervisedService(t)
 			waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
@@ -1025,7 +1026,7 @@ func TestTheOwnersSecondAnswerReachesTheSupervisor(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := len(f.notices())
-			if rec := answerAsk(s, todo.ID, map[string]string{"response": respondExplainFirst}); rec.Code != http.StatusOK {
+			if rec := answerAsk(s, todo.ID, map[string]string{"response": todobook.RespondExplainFirst}); rec.Code != http.StatusOK {
 				t.Fatalf("first answer: %d %s", rec.Code, rec.Body.String())
 			}
 			waitFor(t, "the first answer told", func() bool {
@@ -1057,9 +1058,9 @@ func TestUndecidableUnderStopWaitsForTheUser(t *testing.T) {
 	ctx := context.Background()
 	waitsForReview(t, s, f, todo.ID, "做完了，等你看。")
 	old := time.Now().Add(-92 * time.Hour).UTC()
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewNeedsUser
-		v.Reviews = append(v.Reviews, TaskReview{At: old, Verdict: todobook.ReviewNeedsUser, Note: "草稿改动等用户看了再决定合不合"})
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: old, Verdict: todobook.ReviewNeedsUser, Note: "草稿改动等用户看了再决定合不合"})
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -1106,14 +1107,14 @@ func TestUndeliveredDecisionBypassesSupervisionBatchAndCooldown(t *testing.T) {
 		t.Fatalf("decision was not routed to supervision: %+v", g)
 	}
 	for _, batch := range []time.Duration{0, time.Hour} {
-		if wait, ok := digestWaitWithBatch(g.At, g.At, []superviseSignal{g}, s.superviseTimings(), batch); !ok || wait != 0 {
+		if wait, ok := digestWaitWithBatch(g.At, g.At, []supervisequeue.Signal{g}, s.superviseTimings(), batch); !ok || wait != 0 {
 			t.Fatalf("decision delayed by %s with batch %s", wait, batch)
 		}
 	}
 	s.supervise.mu.Lock()
 	s.supervise.told = map[string]time.Time{"conv1": g.At}
 	s.supervise.mu.Unlock()
-	groups := map[string][]superviseSignal{"conv1": {g}}
+	groups := map[string][]supervisequeue.Signal{"conv1": {g}}
 	if got := s.gateDigestBatches([]string{"conv1"}, groups, g.At, time.Hour, time.Hour); len(got) != 1 || got[0] != "conv1" {
 		t.Fatalf("the recipient's digest still waits: %v", got)
 	}

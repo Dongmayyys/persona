@@ -46,7 +46,7 @@ func TestParkOnAnIssueIsWokenWhenItCloses(t *testing.T) {
 	}
 	b := &s.supervise
 	b.mu.Lock()
-	g, ok := b.pending[(superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview}).id()]
+	g, ok := b.pending[(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview}).ID()]
 	b.mu.Unlock()
 	if !ok || !strings.Contains(g.Detail, "issue this park waits on is closed: "+parkedIssue) {
 		t.Fatalf("review signal = %+v (%v)", g, ok)
@@ -98,8 +98,8 @@ func TestParkIssueURLIsTheEvidenceItself(t *testing.T) {
 		"https://github.com/o/r/issues/99999999999999999999999":            "",
 		"see https://github.com/o/r/issues/40":                             "",
 	} {
-		r := &TaskReview{WaitingOn: todobook.ParkExternalEvent, Evidence: &ParkEvidence{URL: raw}}
-		if got := parkIssueURL(r); got != want {
+		r := &todobook.TaskReview{WaitingOn: todobook.ParkExternalEvent, Evidence: &todobook.ParkEvidence{URL: raw}}
+		if got := todobook.ParkIssueURL(r); got != want {
 			t.Errorf("parkIssueURL(%q) = %q, want %q", raw, got, want)
 		}
 	}

@@ -9,6 +9,8 @@ import (
 
 	assistantmemory "github.com/nwverse/persona/server/internal/node/assistant/memory"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 )
 
@@ -187,20 +189,20 @@ func TestOneMemoryLeavesGuestsAndHealthAlone(t *testing.T) {
 	writeNote(t, n.private, "side.md", "from a side conversation\n", time.Time{})
 
 	recordtest.Put(n.state, "guest-1", recordtest.Row{Launcher: "claude", Guest: []string{"lark_agent_reply"}})
-	recordtest.Put(n.state, "room-1", recordtest.Row{Launcher: "claude", Guest: []string{"meeting_lines"}, GuestKind: guestMeeting})
+	recordtest.Put(n.state, "room-1", recordtest.Row{Launcher: "claude", Guest: []string{"meeting_lines"}, GuestKind: sessionassistant.GuestMeeting})
 	for _, id := range []string{"guest-1", "room-1"} {
 		start, err := n.assistantCompactionSettings(id, n.cwd, "", assistantCompaction{profile: n.privateProfile})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if s, err := readLauncherSettings(start, n.cwd, n.home); err != nil || s["autoMemoryDirectory"] != nil {
+		if s, err := launchers.ReadSettings(start, n.cwd, n.home); err != nil || s["autoMemoryDirectory"] != nil {
 			t.Errorf("%s: the start's settings name a memory directory: %v %v", id, s["autoMemoryDirectory"], err)
 		}
-		path, err := n.guestSettingsFile(id, n.cwd, n.privateProfile, start, false)
+		path, err := n.isolatedSettingsFile(id, n.cwd, n.privateProfile, start, false, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		s, err := readLauncherSettings(path, n.cwd, n.home)
+		s, err := launchers.ReadSettings(path, n.cwd, n.home)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -247,4 +249,28 @@ func TestOneMemoryLeavesGuestsAndHealthAlone(t *testing.T) {
 	if !noteMissing(n.shared, "sleep.md") || !noteMissing(n.shared, "weight.md") || !noteMissing(n.healthInDefaults, "side.md") {
 		t.Error("notes crossed between the main memory and the Health space's")
 	}
+}
+
+// userSetupNode is a node whose home is home and whose own default Claude profile is ~/.claude.
+func userSetupNode(t *testing.T, home string) *Node {
+	t.Helper()
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	os.Unsetenv("CLAUDE_CONFIG_DIR")
+	n := assistantNode(t)
+	n.home, n.dir = home, filepath.Join(home, ".persona")
+	return n
+}
+
+// writtenSettings is what assistantCompactionSettings writes for a conversation in cwd and profile on settings.
+func writtenSettings(t *testing.T, n *Node, cwd, settings, profile string) map[string]any {
+	t.Helper()
+	path, err := n.assistantCompactionSettings("test-id", cwd, settings, assistantCompaction{profile: profile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := launchers.ReadSettings(path, cwd, n.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
 }

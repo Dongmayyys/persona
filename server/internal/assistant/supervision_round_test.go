@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/db"
@@ -61,7 +62,7 @@ func TestContinuationStartsANewSupervisionRound(t *testing.T) {
 				longTurn(s, f, "done", "Wrote the report: notes/coupon-risk.md")
 				waitFor(t, "the review message", func() bool { return supervisionOf(s, f, todo.ID).notices == 1 })
 				// The earlier round was sent back once before its last review.
-				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 					v.Round = 1
 					return true
 				}); err != nil {
@@ -99,7 +100,7 @@ func TestContinuationStartsANewSupervisionRound(t *testing.T) {
 				}
 				// The new round stops short: its supervisor hears of it.
 				s.superviseJudged(ctx, got, time.Now(), turns.TaskDoneCheck{Verdict: verdictNotDone, Reason: "The report is half written"}, nil)
-				if !roundSignalled(s, todo.ID, sigIdle) {
+				if !roundSignalled(s, todo.ID, supervisequeue.SigIdle) {
 					t.Fatal("the continuation's stop short did not reach its supervisor")
 				}
 
@@ -129,10 +130,10 @@ func TestContinuationStartsANewSupervisionRound(t *testing.T) {
 func TestTodoIDTakeoverStartsANewSupervisionRound(t *testing.T) {
 	e := newThreadEnv(t, nil)
 	e.stoppedAgent01()
-	accepted := TaskReview{At: time.Now().Add(-time.Hour), Verdict: todobook.ReviewAccepted, Note: "Released 1.2"}
-	putTodo(e.s, Todo{ID: "todo_x", Title: "发版", Origin: "m1",
-		Supervision: &Supervision{Supervisor: "m1", State: todobook.ReviewAccepted, Reviews: []TaskReview{accepted}},
-		Agents:      []TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
+	accepted := todobook.TaskReview{At: time.Now().Add(-time.Hour), Verdict: todobook.ReviewAccepted, Note: "Released 1.2"}
+	putTodo(e.s, todobook.Todo{ID: "todo_x", Title: "发版", Origin: "m1",
+		Supervision: &todobook.Supervision{Supervisor: "m1", State: todobook.ReviewAccepted, Reviews: []todobook.TaskReview{accepted}},
+		Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "agent01", LinkedAt: time.Now()}}})
 	if !acceptanceStands(todoNow(e.s, "todo_x")) {
 		t.Fatal("the reopened to-do's acceptance does not stand to begin with")
 	}

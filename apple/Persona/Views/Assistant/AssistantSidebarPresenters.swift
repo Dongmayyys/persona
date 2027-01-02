@@ -142,6 +142,7 @@ struct AssistantSidebarPresenters: ViewModifier {
     @Environment(AppModel.self) private var model
     #if os(iOS)
     @Environment(\.padRouter) private var router
+    @Environment(\.shell) private var shell
     #endif
     let ui: AssistantSidebarUI
     let open: (SessionKey) -> Void
@@ -196,6 +197,7 @@ struct AssistantSidebarPresenters: ViewModifier {
         #if os(iOS)
         if ui.pickedSettings {
             ui.pickedSettings = false
+            shell?.drawer.close()
             model.selectedTab = .settings
             return
         }
@@ -203,6 +205,10 @@ struct AssistantSidebarPresenters: ViewModifier {
             ui.pickedPlace = nil
             if let router {
                 router.show(place)
+            } else if let shell {
+                shell.select(0, animated: false)
+                shell.show(place)
+                shell.drawer.close()
             } else if place == .inbox {
                 model.selectedTab = .mail
             }
@@ -210,6 +216,7 @@ struct AssistantSidebarPresenters: ViewModifier {
         }
         if let agent = ui.pickedAgent {
             ui.pickedAgent = nil
+            shell?.drawer.close()
             model.open(agent) // the Agents' chat, beside the sidebar as a notification's would (#4206)
             return
         }
@@ -277,6 +284,8 @@ final class SidebarFeed {
 
     private var lastChatsKey: ChatsCacheKey?
     private var lastChats: AssistantSidebarGroups.Chats?
+    /// The DEBUG sidebar shadow observer, made on first use on the main actor; nil until the list asks for it.
+    private var chatsShadow: SidebarChatsShadowObserver?
 
     private struct HistoryCacheKey: Equatable {
         var sessions: [Session]
@@ -311,7 +320,12 @@ final class SidebarFeed {
         let facts = AssistantSidebarGroups.makeFacts(model: model, tasks: tasks, open: open,
                                                      filedChats: filedChats, keeps: keeps,
                                                      includeGroups: includeGroups)
-        return chats(all, facts: facts)
+        let result = chats(all, facts: facts)
+        let shadow = chatsShadow ?? SidebarChatsShadowObserver()
+        chatsShadow = shadow
+        shadow.enable()
+        shadow.submit(conversations: all, facts: facts)
+        return result
     }
 
     func chats(_ all: [Session], facts: AssistantSidebarGroups.Facts) -> AssistantSidebarGroups.Chats {

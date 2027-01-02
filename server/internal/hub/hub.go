@@ -28,9 +28,13 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/codexinventory"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust"
+	"github.com/nwverse/persona/server/internal/hub/machineremove"
 	"github.com/nwverse/persona/server/internal/hub/personas"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/push"
+	"github.com/nwverse/persona/server/internal/hub/routeowner/lists"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps/phonefallback"
@@ -63,12 +67,9 @@ type Hub struct {
 	linkPing      [2]time.Duration     // tests: heartbeat interval and timeout of new links
 	listedWait    time.Duration        // tests: how long a started session is awaited in the list (0: listedWaitMax)
 	bus           busState             // the services' connections and the roster (bus.go)
-	// extProofs are the managers' proofs' nonces seen lately, extRoster the roster's answers lately about managers off
-	// the bus that proofs name (extensions_proof.go).
-	extProofs proofNonces
-	extRoster rosterSeen
-	// extLost are when this hub started and when managers' bus connections ended here lately (extensions_proof.go).
-	extLost busLosses
+	extProofs     httpauth.ExtensionProofs
+	proofNow      func() time.Time
+
 	// clarificationProofs are short-lived, one-time full-device web question proofs.
 	clarificationProofs hubClarificationProofBook
 	// tests: replaces os.Hostname
@@ -94,8 +95,6 @@ type Hub struct {
 	assistantProfileSave assistantProfileSaveState
 	logger               *log.Logger
 	traffic              trafficLog // privacy-safe minute counters, flushed to the journal
-	machines             []*Machine
-	byID                 map[string]*Machine
 	// fs.watch: generation fences stale node writes, and forced replays survive machine-ID recreation.
 	fsWatchGenMu         sync.Mutex
 	fsWatchGen           map[string]uint64
@@ -110,12 +109,14 @@ type Hub struct {
 
 	terms terminals  // the terminal tab's live streams (terminal.go)
 	fulls fullRelays // the web's full herdr views (herdrclient.go)
-
-	devices      devicesState     // the manager's machines as it reports them (devices_link.go)
-	backfillGate readPriorityGate // yields bulk history backfills to foreground reads/watches (read_priority.go)
-	trust        machineTrust     // the computers waiting to be confirmed (machine_trust.go)
-	// machineAdd: one computer is added for a pairing code at a time (machines_add.go), so two get different ids.
-	machineAdd sync.Mutex
+	trust struct {
+		trust.State
+		revocations machineremove.RevokeBook
+	}
+	registryOnce    sync.Once
+	nodeRequests    nodeRequestState
+	machineRegistry *registry.Service[*Machine, *busConn]
+	sourceMoves     federation.SourceMoves
 	// linkSwitch: the switches of ssh computers to Persona Link under way (link_switch.go).
 	linkSwitch linkSwitches
 
@@ -131,17 +132,10 @@ type Hub struct {
 	pins        *Pins      // pinned spaces / agents; loaded from settings on first use
 	deletedSend sync.Mutex // one send of the hub's deleted-session notes to the managers at a time (fleet_link.go)
 
-	todoOwnersMu sync.RWMutex
-	todoOwners   map[string]string // todo id -> manager id
-	todoAnswers  todoAnswers       // manager-tagged to-do lists, revalidated on each read
-
-	inboxForms   inboxForms   // the inbox lists' items as localized lately (inbox_forms.go)
-	inboxAnswers inboxAnswers // the merged inbox answer, reused while no manager's inbox moved (inbox_answers.go)
+	listReads lists.State // manager-stamped reads and their learned to-do owners
 	// handoffRecorded: the refused approvals of hand-off cards recorded lately (secret_handoff.go).
 	handoffRecorded handoffRecorded
 
-	// machineEventsMu keeps machine-list snapshots in the order they are queued.
-	machineEventsMu sync.Mutex
 	// sessionsSent: each machine's last session list sent to the apps, as encoded (broadcastSessions).
 	sessionsMu   sync.Mutex
 	sessionsSent map[string][]sentSession
@@ -162,12 +156,9 @@ type Hub struct {
 
 	// linkDesktops: the computers whose Persona Link says the user is at them (desktops.go); guarded by mu.
 	linkDesktops linkDesktops
-
-	// stopping: a planned stop has begun (beginStop, docs/operations/hub-restart.md): what the stop itself causes (machines going
-	// offline, their questions ending) is not news for the apps, which reconnect to the next hub in a moment.
+	// stopping: suppress stop-induced offline events while apps reconnect (beginStop, docs/operations/hub-restart.md).
 	stopping atomic.Bool
-	// slot: the hub's edge started this process (hub_edge.go, docs/operations/hub-restart.md "Blue-green switching: the hub's edge"); it listens on the edge's
-	// sockets, and an update or a rollback hands over to the next slot instead of exec'ing. nil: the hub listens itself.
+	// slot: edge-owned sockets and handover (hub_edge.go); nil means the hub listens itself.
 	slot *hubedge.Slot
 	// deltas: the live text of each session's message being generated, as last relayed (machine, session -> text): a
 	// client subscribing in the middle of it gets it after the backlog instead of waiting for the next token.
@@ -197,8 +188,8 @@ type Hub struct {
 
 	// askVia replaces fleet.ask in tests that play the manager (waitInteraction).
 	askVia func(context.Context, proto.Interaction) (proto.Resolution, error)
-	// prepared owns hub-side retained settings handles (prepared_settings.go).
-	prepared preparedSettings
+	// prepared owns hub-side retained settings handles (httpauth/prepared_settings.go).
+	prepared httpauth.PreparedSettings
 	// reported is what the manager told of the nodes' interactions and the fleet (fleet_link.go).
 	reported fleetCache
 
@@ -208,12 +199,11 @@ type Hub struct {
 	assistant assistantState
 	owners    ownerCache    // the default manager, kept a moment (ownership.go)
 	others    managerStates // the other managers' (manager_state.go)
-	moving    moves         // who carries what changing (ownership_moves.go)
 	// userLocale: the user's language, an i18n.Lang; langs: each device's language that decides it (locale.go)
 	userLocale atomic.Value
 	langs      userLangs
-	apps       clientApps  // the apps' versions as they last said (client_apps.go)
-	deleted    deletedBook // conversations taken out of the apps' lists (deleted_sessions.go)
+	apps       clientApps                // the apps' versions as they last said (client_apps.go)
+	deleted    sessioncache.DeletionBook // conversations taken out of the apps' lists (sessioncache/deleted_sessions.go)
 
 	secret          secretState                         // secretkey.go
 	devtok          devTokens                           // device token lookups (devicetokens.go)
@@ -236,7 +226,6 @@ type Hub struct {
 	tunnel      federation.TunnelState // raw-TLS Persona Link tunnels over the mesh (peer_tunnel.go)
 	peerFed     *federation.Peer       // converged peer dial/link/pair/tunnel/auth core (hub/federation)
 	peerFedOnce sync.Once              // guards one-time federation component construction
-	fleet       fleet                  // guards machines and byID (machines.go)
 	// historyReads are the history rows an extension's or scoped token was given lately, which it may read though
 	// the live list does not have them (sessions_history.go).
 	historyReads sessioncache.HistoryReads
@@ -250,14 +239,6 @@ type Hub struct {
 
 // Store is the hub's persistence (internal/db on Postgres).
 type Store interface {
-	CreateLockTest(ctx context.Context, t db.LockTest) error
-	LockTest(ctx context.Context, deviceID, testID string) (*db.LockTest, error)
-	DueLockTests(ctx context.Context, at time.Time) ([]db.LockTest, error)
-	NextLockTestDue(ctx context.Context) (*time.Time, error)
-	AttemptLockTest(ctx context.Context, testID string, sessionID int64, at time.Time) (bool, error)
-	ReceiveLockTest(ctx context.Context, deviceID, testID string, shown *bool, at time.Time) (*db.LockTest, error)
-	RecoverLockTests(ctx context.Context, at time.Time) error
-	PruneLockTests(ctx context.Context, before time.Time) error
 	InsertDeviceSession(ctx context.Context, s db.DeviceSession) (int64, error)
 	UpdateDeviceSessionHeartbeat(ctx context.Context, id int64, interval int) error
 	FinishDeviceSession(ctx context.Context, id int64, at time.Time, reason string, interval int) error
@@ -272,14 +253,6 @@ type Store interface {
 	CleanupClientOps(ctx context.Context, before time.Time) error
 	ReplacePhoneTools(ctx context.Context, registration db.PhoneToolRegistration) error
 	PhoneTools(ctx context.Context) ([]db.PhoneToolRegistration, error)
-	FindQueuedPhoneWrite(ctx context.Context, tool string, args json.RawMessage) (*db.PhoneWrite, error)
-	EnqueuePhoneWrite(ctx context.Context, id, tool string, args json.RawMessage) (*db.PhoneWrite, error)
-	PhoneWrites(ctx context.Context) ([]db.PhoneWrite, error)
-	QueuedPhoneWrites(ctx context.Context) ([]db.PhoneWrite, error)
-	ClaimPhoneWrite(ctx context.Context, id string) (bool, error)
-	FinishPhoneWrite(ctx context.Context, id, state string, result json.RawMessage) error
-	CancelPhoneWrite(ctx context.Context, id string) (*db.PhoneWrite, error)
-	RecoverPhoneWrites(ctx context.Context) error
 	ClaimSend(ctx context.Context, id, machine, session string) (string, error)
 	SettleSend(ctx context.Context, id, state string) error
 	UpsertDevice(ctx context.Context, d db.Device) error
@@ -353,16 +326,16 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h := &Hub{
 		deployCtx: ctx,
 		shutdown:  budget, cfg: cfg, version: b.Version, build: b, logger: slot.Logger(),
-		byID: map[string]*Machine{}, clients: map[*client]struct{}{},
-		slot: slot,
+		clients: map[*client]struct{}{},
+		slot:    slot,
 	}
 	defer func() { h.flushTraffic(time.Now(), true) }()
 	h.bus.stats = newBusStats(h.logf)
 	if h.bus.stats != nil {
 		defer h.bus.stats.flush(true)
 	}
-	h.extLost.started = time.Now() // managers' extensions may call before their managers are back (extensions_proof.go)
-	h.teeErrors()                  // the log's error lines become reports while an extension takes them (error_reports.go)
+	h.extProofs.Start(time.Now()) // managers' extensions may call before their managers are back (extensions_proof.go)
+	h.teeErrors()                 // the log's error lines become reports while an extension takes them (error_reports.go)
 	defer telemetry.Start("persona-hub", b.Version, cfg.Telemetry, h.telemetryNames, h.logf).Stop()
 	h.builtinLooks = builtinPersonaFS()
 	h.live = newLiveActivities(h)
@@ -406,13 +379,13 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	}()
 	h.store = database
 	h.loadDRStartup(ctx) // fail-closed DR quarantine & instance ID before writers, phone queue, pushes, mesh, or assistant start
-	if err := h.loadMachineRevocations(ctx); err != nil {
+	if err := h.machineRevocations().Load(ctx); err != nil {
 		return fmt.Errorf("load machine revocations: %w", err)
 	}
 	if err := h.validateDevicesOwner(ctx); err != nil {
 		return err
 	}
-	if err := h.validateFixedManager(ctx, "ui_placements_owner", h.cfg.UIPlacementsOwner); err != nil {
+	if err := h.managerDirectory().ValidateFixed(ctx, "ui_placements_owner", h.cfg.UIPlacementsOwner); err != nil {
 		return err
 	}
 	h.startHelloWriters()
@@ -450,10 +423,10 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	go h.artifactOwner().MaintenanceLoop(ctx)
 	// The machines are the manager's to connect (devices_link.go); until it reports them they show as before a
 	// restart (what it handed over), before the assistant's process starts and takes that hand-over.
-	h.loadMachineTrust(ctx)          // before the manager connects them and the assistant asks (machine_trust.go)
+	h.machineTrust().Load(ctx)       // before the manager connects them and the assistant asks (machine_trust.go)
 	h.sharing().LoadSharingSite(ctx) // in the manager's first hand-over (sharing_site.go)
 	h.startDevices(ctx)
-	go h.machineTrustLoop(ctx)
+	go h.machineTrust().Run(ctx, h.expiryPermit, h.retryMachineAssignments)
 	h.initMesh(ctx) // before the manager connects: a member leaves its computers to the center (mesh_group.go)
 	go h.terminalKeepalive(ctx)
 	go h.fullKeepalive(ctx)
@@ -463,9 +436,9 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	startResidentHandoverWatch(ctx, h.build, h.logf)
 	h.sayMovedSections()
 	h.sayRetiredKeys()
-	h.slot.ExpectManager(h.cfg.Assistant.StartsBuiltin()) // before serveHTTP listens: clients' first requests wait for it
-	// The assistant, its own process on the bus (assistant_process.go); it carries the machines, so the hub's stop
-	// waits for it as it waited for the node connections.
+	h.slot.ExpectManager(h.cfg.Assistant.StartsBuiltin()) // ordinary HTTP startup admission
+	h.bus.initialHello.Configure(h.cfg.Assistant.StartsBuiltin() || h.cfg.Assistant.ServiceBound(), h.defaultOwnerOrErr, h.managerStore(), h.liveManagerHello)
+	// The stop waits for the assistant process and its machines (assistant_process.go).
 	h.nodeWorkers.Add(1)
 	go func() {
 		defer h.nodeWorkers.Done()
@@ -479,7 +452,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 		h.upd.start(ctx)
 	}
 	go func() { // the admin UI's first-run setup code, while it has no password (httpauth/admin_setupcode.go)
-		if store, ok := h.adminDB(); ok {
+		if store, ok := h.store.(httpauth.AdminStore); ok && h.store != nil {
 			h.adminCore().Startup(ctx, store)
 		}
 	}()
@@ -534,9 +507,7 @@ func (h *Hub) broadcastMachines() {
 	if h.pruneSessionListMachines() {
 		h.broadcastSessionListNotice()
 	}
-	h.machineEventsMu.Lock()
-	h.broadcast(proto.NewMachinesEvent(h.machineList()))
-	h.machineEventsMu.Unlock()
+	h.reg().PublishMachines(h)
 	h.peerComponent().MeshTouch() // a member's record says which of its computers the center can reach through it
 	h.assistantUpdated()
 	h.devicesChanged()
@@ -548,7 +519,7 @@ func (h *Hub) sessionsChanged(m *Machine) {
 }
 
 func (h *Hub) machineName(id string) string {
-	if m := h.localMachine(id); m != nil {
+	if m := h.reg().MachineByID(id); m != nil {
 		return m.name()
 	}
 	return id
@@ -750,9 +721,9 @@ func (h *Hub) callPhoneWithWaitAutonomousV2(ctx context.Context, name string, ar
 	if err != nil {
 		return phonefallback.Response(proto.TextResult(err.Error(), true), nil)
 	}
-	if queue && h.store != nil {
+	if st := h.phoneWriteStore(); queue && st != nil {
 		lookupCtx, cancel := context.WithTimeout(ctx, phoneToolsTimeout)
-		existing, err := h.store.FindQueuedPhoneWrite(lookupCtx, name, args)
+		existing, err := st.FindQueuedPhoneWrite(lookupCtx, name, args)
 		cancel()
 		if err != nil {
 			return phonefallback.Response(proto.TextResult(err.Error(), true), nil)

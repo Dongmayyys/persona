@@ -1014,6 +1014,39 @@ test("a row from before the block, read late, opens nothing", async ({ openApp, 
   await expect(notice(page)).toContainText(TITLE);
 });
 
+for (const [size, viewport, theme] of SIZES) {
+  test(`a row from before a newer block, read late for Try again, opens nothing, and the next try asks anew (${size})`, async ({ openApp, page }) => {
+    const f = farOff(), waiting: ((row: Json) => Promise<void>)[] = [], read: string[] = [];
+    f.target = { ...f.target, bot: { ...(f.target.bot as Json), sessionId: undefined } }; // a bot without a chat: its own page
+    const open = f.target;
+    f.block();
+    await openApp({ ...f.options, viewport, theme, path: "/a/bot_studio%3Aendpoint" });
+    await f.change(page, { sessions: [f.target], remove: [] });
+    await expect(notice(page)).toContainText(TITLE);
+    page.on("request", (r) => { if (/bot_studio.*messages|agents\/outbox/.test(r.url())) read.push(r.url()); }); // the page read before it heard of the block
+    await page.route(/\/agents\/sessions\/bot_studio(:|%3A)endpoint$/, (route) => { waiting.push((session) => route.fulfill({ json: { session } }).catch(() => {})); });
+    const button = notice(page).getByRole("button", { name: "Try again" });
+    await button.click();
+    await expect.poll(() => waiting.length).toBeGreaterThan(0);
+    await page.waitForTimeout(300);
+    const before = waiting.splice(0);
+    await f.change(page, { sessions: [{ ...f.target }], remove: [] }); // blocked once more
+    await Promise.all(before.map((answer) => answer(open)));
+    await page.waitForTimeout(600);
+    await expect(notice(page)).toContainText(TITLE);
+    expect(read).toEqual([]);
+    await shot(page, `late-try-${size}`);
+    f.target = open;
+    await button.click(); // the page has let go of the first try
+    await expect.poll(() => waiting.length).toBeGreaterThan(0);
+    await expect(notice(page)).toBeVisible();
+    await Promise.all(waiting.splice(0).map((answer) => answer(open)));
+    await expect(notice(page)).toHaveCount(0);
+    await expect.poll(() => read.length).toBe(2); // its messages and its outbox, once each
+    await shot(page, `late-try-open-${size}`);
+  });
+}
+
 test("with Data Saver on an open chat closes, stays closed over a reload and opens again all the same", async ({ openApp, page }) => {
   await page.addInitScript(() => Object.defineProperty(navigator, "connection", { value: { saveData: true, addEventListener() {}, removeEventListener() {} } }));
   const h = hub();
@@ -1091,5 +1124,59 @@ for (const [size, viewport, theme] of SIZES) {
     await expect(card).toContainText(ASK);
     await expect(card.locator("textarea, input[type=text]").first()).toHaveValue("Ask Mia first");
     expect(posts).toEqual([]);
+  });
+}
+
+// The block is over, the waiting cards are read, and the last thing the page ever hears comes while they are: a change of the list.
+for (const [size, viewport, theme] of SIZES) for (const lost of [true, false]) {
+  test(`${lost ? "cards whose read fails are read once more for the last change of the list" : "cards that come are read once, whatever changes meanwhile"} (${size})`, async ({ openApp, page }) => {
+    if (lost) refusals(page, 500);
+    const h = hub(), side = h.state.chats[1], open = h.card, posts: string[] = [];
+    let revision = 1, exact: Json[] = [side], reads = 0, held: (() => void) | undefined;
+    const api: typeof h.options.api = (request) => {
+      const { path, search = "" } = request as { path: string; search?: string }, q = new URLSearchParams(search);
+      if (path !== "/sessions") return h.options.api(request);
+      const rows = q.has("session_id") ? exact.filter((c) => c.machine_id === q.get("machine_id") && c.session_id === q.get("session_id")) : q.has("since") ? [] : h.state.chats.filter((c) => c !== side);
+      return { body: { sessions: rows, remove: [], added: [], has_more: false, total: rows.length, revision: `s${revision}` } };
+    };
+    /** Something else in the list changed, and it is read. */
+    const change = async () => {
+      revision++;
+      await page.clock.setFixedTime(new Date(NOW + revision * 5_000));
+      h.state.send!({ type: "sessions_list", revision: `s${revision}`, since: `s${revision - 1}`, changed: [["attic", "home"]] });
+      await page.waitForTimeout(400);
+    };
+    await openApp({ ...h.options, api, viewport, theme, path: "/requests/i1", features: ["sessions_list", "sessions_lookup", "sessions_list_changes"] });
+    page.on("request", (r) => { if (r.method() !== "GET" && /\/(messages|chats|resolve)/.test(r.url())) posts.push(r.url()); });
+    const card = page.locator("[data-pending-card]"), draft = card.locator("textarea, input[type=text]").first(), go = (path: string) => page.evaluate((to) => { history.pushState(null, "", to); dispatchEvent(new PopStateEvent("popstate")); }, path);
+    await expect(card).toContainText(ASK);
+    await draft.fill("Ask Mia first");
+    exact = [];
+    h.block();
+    h.state.send!({ type: "interaction", interaction: h.state.cards[0] });
+    await expect(card).toContainText(TITLE);
+    await page.route("**/api/v1/interactions", async (route) => {
+      if (reads++) return route.fallback();
+      await new Promise<void>((done) => { held = done; });
+      return lost ? route.fulfill({ status: 500, json: { error: "failed", code: "internal" } }) : route.fallback();
+    });
+    // its end: the card comes, then its row, and the cards are read for the words
+    h.lift();
+    h.state.cards = [open];
+    exact = [side];
+    h.state.send!({ type: "interaction", interaction: open });
+    await expect.poll(() => reads).toBe(1);
+    await change();
+    await expect(card).toContainText(TITLE);
+    await expect(card).not.toContainText(ASK);
+    expect(reads).toBe(1);
+    held!();
+    // nothing else comes from here on
+    await expect(card).toContainText(ASK);
+    await expect(draft).toHaveValue("Ask Mia first");
+    await go("/inbox");
+    await expect(main(page).getByRole("heading", { name: /^Needs you/ })).toContainText("1 agent");
+    await page.waitForTimeout(1500);
+    expect([reads, posts]).toEqual([lost ? 2 : 1, []]);
   });
 }

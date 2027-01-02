@@ -12,7 +12,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -46,7 +49,7 @@ func TestEngineSwitchClaudeToAgyOnNextMessage(t *testing.T) {
 	n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, longTurn)
 	withAgyLauncher(t)
 	agent := claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", cwd, "")
-	agent["tokens"] = map[string]any{"persona_todo_ref": "todo-agy@m1/" + sidA, personaTabToken: sidA}
+	agent["tokens"] = map[string]any{"persona_todo_ref": "todo-agy@m1/" + sidA, reclaim.TabToken: sidA}
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agent}, nil))
 	title := rowOf(t, n, sidA).Title
 
@@ -287,7 +290,7 @@ func TestEngineSwitchToRemoteAgyDoesNotResumeLocalConversation(t *testing.T) {
 	recordtest.Put(n.state, parkedID, recordtest.Row{Launcher: "agy", Cwd: cwd, StartedAt: until.Add(-5 * time.Minute)})
 	n.state.TransferEngineHistory(sidA, []proto.EngineLeg{{SessionID: parkedID, Agent: agyAgent, Until: until}})
 
-	mustNoErr(t, pick(t, n, map[string]any{"launcher": agyRemoteCLILauncher, "model": "gemini-4-neon-high"}))
+	mustNoErr(t, pick(t, n, map[string]any{"launcher": launchers.AgyRemoteCLILauncher, "model": "gemini-4-neon-high"}))
 	quitsOn(f, "w1:p1", sidA, nil, shellPane("w1:p1", "w1:t1", "w1", cwd, sidA))
 	cmds := agyComesUp(t, f, cwd, "", true)
 	agyTakesIt(f, cwd, "")
@@ -396,7 +399,7 @@ func TestEngineSwitchToAgyStopsWhenTheFirstMessageIsUnconfirmed(t *testing.T) {
 				}
 				return
 			}
-			if code, data := refusalOf(t, err); code != "" || data["delivered"] != deliveredUnknown {
+			if code, data := refusalOf(t, err); code != "" || data["delivered"] != sessionexec.DeliveredUnknown {
 				t.Fatalf("answered %q %v (%v), want delivered unknown", code, data, err)
 			}
 			if got := cmds(); len(got) != 1 || !strings.Contains(got[0], "--conversation "+agySwitchConv) || len(promptsTo(f)) != 1 {

@@ -249,7 +249,7 @@ func TestExternalPRParkRejectsOlderReceiptAndKeepsPollInterval(t *testing.T) {
 	if _, err := reviewErr(s, task.ID, externalPRParkArgs(externalPRSource)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.updateSupervision(context.Background(), task.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(context.Background(), task.ID, func(v *todobook.Supervision) bool {
 		v.Reviews[len(v.Reviews)-1].At = time.Now().Add(-time.Minute)
 		return true
 	}); err != nil {
@@ -354,7 +354,7 @@ func TestExternalPRParkReceiptAndReviewRecoverTogether(t *testing.T) {
 	hub.setSessions("server",
 		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-	if _, _, err := third.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+	if _, _, err := third.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 		v.Supervisor = "conv2"
 		return true
 	}); err != nil {
@@ -420,7 +420,7 @@ func TestQueuedExternalPRWakeStaysWithMainForLegacySideSupervisor(t *testing.T) 
 	f.setSessions("server",
 		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 		v.Supervisor, v.SupervisorSource = "conv2", ""
 		return true
 	}); err != nil {
@@ -429,9 +429,9 @@ func TestQueuedExternalPRWakeStaysWithMainForLegacySideSupervisor(t *testing.T) 
 	s.deploy.forge = &externalPRForge{terminal: "merged"}
 	s.sweepPRStatuses(ctx, time.Now())
 	s.supervise.mu.Lock()
-	wake, ok := s.supervise.pending[(superviseSignal{Todo: task.ID, Kind: supervisequeue.SigReview}).id()]
+	wake, ok := s.supervise.pending[(supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigReview}).ID()]
 	s.supervise.mu.Unlock()
-	if !ok || !hasTodoDelivery(wake) {
+	if !ok || !wake.HasTodoDelivery() {
 		t.Fatalf("the merged PR did not raise an Outbox-owned review wake: %+v", wake)
 	}
 	if to := s.digestTarget(ctx, s.settings(ctx), wake); to != "conv1" {
@@ -451,7 +451,7 @@ func TestQueuedExternalPRWakeStaysWithMainForLegacySideSupervisor(t *testing.T) 
 		return n
 	}
 	waitFor(t, "the PR receipt to leave the relay queue", func() bool {
-		return received("conv1")+received("conv2") > 0 && s.queuedFor("conv1") == 0 && s.queuedFor("conv2") == 0
+		return received("conv1")+received("conv2") > 0 && s.relays.QueueCount("conv1") == 0 && s.relays.QueueCount("conv2") == 0
 	})
 	if received("conv1") != 1 || received("conv2") != 0 {
 		t.Fatalf("the receipt reached main %d time(s) and the side conversation %d time(s), want main once",
@@ -492,7 +492,7 @@ func TestExternalPRParkWakesOnMergeConflict(t *testing.T) {
 				if got := todoNow(s, task.ID); got.Supervision.State != todobook.ReviewParked || pendingReviewSignal(s, task.ID) {
 					t.Fatalf("conflict without head woke external park: state=%q pending=%v", got.Supervision.State, pendingKinds(s, task.ID))
 				}
-				// Open with conflicts + head wakes the external park once, without duplicating sigPRConflict.
+				// Open with conflicts + head wakes the external park once, without duplicating supervisequeue.SigPRConflict.
 				sweep(stages.TodoPRStatus{State: "open", HeadOID: "head-conflict-1", Conflicts: true}, 2*deployRecheck)
 				got := todoNow(s, task.ID)
 				if got.Supervision.State != todobook.ReviewPending || !slices.Equal(pendingKinds(s, task.ID), []string{supervisequeue.SigReview}) {
@@ -510,7 +510,7 @@ func TestExternalPRParkWakesOnMergeConflict(t *testing.T) {
 				if !ok || !strings.Contains(entry.Detail, "merge conflicts") || !strings.Contains(entry.Detail, "head-conflict-1") || !strings.Contains(entry.Detail, externalPRSource) || strings.Contains(entry.Detail, "pullrequestreview-0") {
 					t.Fatalf("conflict wake detail = %q (ok=%v)", entry.Detail, ok)
 				}
-				// Repeated sweep on the same conflicting head must not emit a duplicate sigPRConflict.
+				// Repeated sweep on the same conflicting head must not emit a duplicate supervisequeue.SigPRConflict.
 				s.sweepPRStatuses(ctx, now.Add(3*deployRecheck))
 				if !slices.Equal(pendingKinds(s, task.ID), []string{supervisequeue.SigReview}) {
 					t.Fatalf("repeated sweep on same conflicting head added duplicate signal: %v", pendingKinds(s, task.ID))
@@ -550,11 +550,11 @@ func TestExternalPRParkConflictRespectsAgentRoutingAndFallback(t *testing.T) {
 				}
 				return
 			}
-			// Agent offline: fallback must wake external park once via supervisequeue.SigReview, without duplicate sigPRConflict.
+			// Agent offline: fallback must wake external park once via supervisequeue.SigReview, without duplicate supervisequeue.SigPRConflict.
 			if sends := len(sentToAgent(f)) - before; sends != 0 || got.Supervision.State != todobook.ReviewPending || !slices.Equal(pendingKinds(s, task.ID), []string{supervisequeue.SigReview}) {
 				t.Fatalf("fallback did not wake external park cleanly: sends=%d state=%q pending=%v", sends, got.Supervision.State, pendingKinds(s, task.ID))
 			}
-			// Repeated sweep on same head does not add a duplicate sigPRConflict.
+			// Repeated sweep on same head does not add a duplicate supervisequeue.SigPRConflict.
 			s.sweepPRStatuses(ctx, now.Add(deployRecheck))
 			if !slices.Equal(pendingKinds(s, task.ID), []string{supervisequeue.SigReview}) {
 				t.Fatalf("fallback repeated sweep added duplicate wake: %v", pendingKinds(s, task.ID))

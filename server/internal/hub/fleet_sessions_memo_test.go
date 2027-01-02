@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -30,7 +31,7 @@ type memoHub struct {
 func newMemoHub(t *testing.T) *memoHub {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	h.machines, h.byID["box"] = append(h.machines, m), m
+	h.reg().AddRosterMachine("box", m)
 	x := &memoHub{h: h, m: m}
 	for i := range 5 {
 		x.connect(i >= 2)
@@ -63,13 +64,7 @@ func (x *memoHub) got() [][]string {
 
 // setOwner makes manager the one that carries the machine.
 func (x *memoHub) setOwner(manager string) {
-	d := &x.h.devices
-	d.mu.Lock()
-	if d.kept == nil {
-		d.kept = map[string]string{}
-	}
-	d.kept["box"] = manager
-	d.mu.Unlock()
+	x.h.restoreKeepers(map[string]string{"box": manager})
 }
 
 // A random sequence of the manager's lists, revs and owner changes, taken by the bus handler (each list's changed
@@ -109,7 +104,7 @@ func memoMatchesWholeLists(t *testing.T, rng *rand.Rand, steps int, deletions bo
 				return
 			default:
 			}
-			kept, owner := fast.m.keptSessions(), fast.h.machineOwner("box")
+			kept, owner := fast.m.keptSessions(), fast.h.reg().MachineOwner("box")
 			if got, want := fast.m.encodeKept(kept, owner, fast.m.rawsFor(kept)), encodeStamped(kept, owner); !sameSessions(got, want) {
 				t.Error("a concurrent encoding of the kept list differs")
 				return
@@ -199,7 +194,7 @@ func memoMatchesWholeLists(t *testing.T, rng *rand.Rand, steps int, deletions bo
 			ref.h.takeFleetSessions(p)  // the whole list, decoded and encoded as before
 		}
 		memoCompare(t, step, fast, ref)
-		if len(fast.m.deletedConversations) > 0 && len(fast.m.rawsFor(fast.m.keptSessions())) > 0 {
+		if slices.ContainsFunc(fast.m.keptSessions(), func(row proto.Session) bool { return row.IsDeleted() }) && len(fast.m.rawsFor(fast.m.keptSessions())) > 0 {
 			reused++
 		}
 	}
@@ -288,7 +283,7 @@ func TestDeletionsDuringDelayedLists(t *testing.T) {
 			}
 		}
 	}
-	if sent := x.h.sessionsSent["box"]; len(sent) != 6 || !sameSessions(sent, encodeStamped(x.h.shown("box", x.m.keptSessions()), x.h.machineOwner("box"))) {
+	if sent := x.h.sessionsSent["box"]; len(sent) != 6 || !sameSessions(sent, encodeStamped(x.h.deletions().Shown("box", x.m.keptSessions()), x.h.reg().MachineOwner("box"))) {
 		t.Errorf("%d rows sent last, want the 6 left", len(sent))
 	}
 }
@@ -345,7 +340,11 @@ func memoCompare(t *testing.T, step int, fast, ref *memoHub) {
 		t.Fatalf("step %d: indexed rows differ:\n got %+v\nwant %+v", step, got, want)
 	}
 	raws := fast.m.rawsFor(fast.m.keptSessions())
-	for id := range fast.m.deletedConversations {
+	for _, row := range fast.m.keptSessions() {
+		if !row.IsDeleted() {
+			continue
+		}
+		id := row.SessionID
 		if raws[id] != "" {
 			t.Fatalf("step %d: deleted %s has its bytes", step, id)
 		}
@@ -383,7 +382,7 @@ func memoRow(rng *rand.Rand, id int) string {
 func TestWholeListProjectedOncePerKind(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	h.machines, h.byID["box"] = append(h.machines, m), m
+	h.reg().AddRosterMachine("box", m)
 	m.sessions = []proto.Session{{MachineID: "box", SessionID: "s1", Work: &proto.WorkState{Link: &proto.WorkLink{URL: "persona://pair"}}}}
 	var apps []*client
 	for _, canonical := range []bool{false, true, false, true} {
@@ -393,7 +392,7 @@ func TestWholeListProjectedOncePerKind(t *testing.T) {
 		apps = append(apps, c)
 	}
 	h.sessionsChanged(m)
-	full := sessionsMessage("box", encodeStamped(m.sessions, h.machineOwner("box")))
+	full := sessionsMessage("box", encodeStamped(m.sessions, h.reg().MachineOwner("box")))
 	if string(compat.ProjectJSON(full, false)) == string(full) {
 		t.Fatal("the list is not one an older app gets projected")
 	}

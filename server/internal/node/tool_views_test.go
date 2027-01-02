@@ -14,9 +14,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -145,7 +147,7 @@ func TestToolViewsStrippedBeforeModelRuntimeAcrossAllCallPaths(t *testing.T) {
 			t.Fatal(err)
 		}
 		n.processes.Register(cliSess, "", testProc(agentexec.ProcessStart{ID: cliSess, Cwd: cwd, Cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}}))
-		n.assistantPrepared = map[string]assistantPrepareState{assistantPrepareDir(cwd): {connectors: []string{"amap"}}}
+		n.preparations.Store(cwd, toolgate.NewPreparation(assistantskills.Selection{Connectors: []string{"amap"}}, nil))
 		line := sockAsk(map[string]any{"kind": "cli.call", "name": "amap_route", "args": map[string]any{}})
 		if strings.Contains(line, `"tool_views"`) {
 			t.Fatalf("cli.call leaked tool_views to CLI caller: %s", line)
@@ -360,7 +362,7 @@ func TestToolViewsWatchPushSplitBatchesAndSizeAccounting(t *testing.T) {
 	if err != nil || len(items1) != 1 {
 		t.Fatalf("refresh1 = %+v, %v", items1, err)
 	}
-	n.pushItems(sid, items1, span1)
+	n.output().Push(sid, items1, span1)
 
 	// Tool finishes now and returns ToolViews; next watch batch carries only KindToolResult.
 	tr := proto.ToolResult{ToolViews: []wire.View{testMapView("v-split", "Split Push")}}
@@ -370,7 +372,7 @@ func TestToolViewsWatchPushSplitBatchesAndSizeAccounting(t *testing.T) {
 	if err != nil || len(items2) != 1 {
 		t.Fatalf("refresh2 = %+v, %v", items2, err)
 	}
-	n.pushItems(sid, items2, span2)
+	n.output().Push(sid, items2, span2)
 
 	pushedItems := func(sessionID string) []proto.Item {
 		hub.mu.Lock()

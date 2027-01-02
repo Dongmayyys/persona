@@ -1,10 +1,12 @@
 package moduleslot_test
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr/moduleslot"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
@@ -38,7 +40,7 @@ func TestClaimedProviderMatrix(t *testing.T) {
 			name:          "claimed running and active",
 			recordEnabled: true,
 			moduleOn:      true,
-			status:        modapi.InstallationProviderStatus{Authority: modapi.ModuleOwnershipClaimed, Matched: true, Enabled: true, Active: true, Provider: matchedProvider},
+			status:        modapi.InstallationProviderStatus{Authority: string(modapi.ModuleOwnershipClaimed), Matched: true, Enabled: true, Active: true, Provider: matchedProvider},
 			inAvail:       available,
 			wantOK:        true,
 			wantLoaded:    true,
@@ -48,7 +50,7 @@ func TestClaimedProviderMatrix(t *testing.T) {
 			name:          "claimed stopped not active",
 			recordEnabled: true,
 			moduleOn:      true,
-			status:        modapi.InstallationProviderStatus{Authority: modapi.ModuleOwnershipClaimed, Matched: true, Enabled: true, Active: false, Provider: matchedProvider},
+			status:        modapi.InstallationProviderStatus{Authority: string(modapi.ModuleOwnershipClaimed), Matched: true, Enabled: true, Active: false, Provider: matchedProvider},
 			inAvail:       available,
 			wantOK:        true,
 			wantLoaded:    false,
@@ -58,7 +60,7 @@ func TestClaimedProviderMatrix(t *testing.T) {
 			name:          "claimed runtime error preserved",
 			recordEnabled: true,
 			moduleOn:      true,
-			status:        modapi.InstallationProviderStatus{Authority: modapi.ModuleOwnershipClaimed, Matched: true, Enabled: true, Active: false, Provider: matchedProvider},
+			status:        modapi.InstallationProviderStatus{Authority: string(modapi.ModuleOwnershipClaimed), Matched: true, Enabled: true, Active: false, Provider: matchedProvider},
 			inAvail:       runtimeErr,
 			wantOK:        true,
 			wantLoaded:    false,
@@ -68,7 +70,7 @@ func TestClaimedProviderMatrix(t *testing.T) {
 			name:          "claimed extension disabled",
 			recordEnabled: false,
 			moduleOn:      true,
-			status:        modapi.InstallationProviderStatus{Authority: modapi.ModuleOwnershipClaimed, Matched: true, Enabled: false, Active: false, Provider: matchedProvider},
+			status:        modapi.InstallationProviderStatus{Authority: string(modapi.ModuleOwnershipClaimed), Matched: true, Enabled: false, Active: false, Provider: matchedProvider},
 			inAvail:       disabled,
 			wantOK:        true,
 			wantLoaded:    false,
@@ -78,7 +80,7 @@ func TestClaimedProviderMatrix(t *testing.T) {
 			name:          "claimed required contribution disabled",
 			recordEnabled: true,
 			moduleOn:      true,
-			status:        modapi.InstallationProviderStatus{Authority: modapi.ModuleOwnershipClaimed, Matched: true, Enabled: false, Active: false, Provider: matchedProvider},
+			status:        modapi.InstallationProviderStatus{Authority: string(modapi.ModuleOwnershipClaimed), Matched: true, Enabled: false, Active: false, Provider: matchedProvider},
 			inAvail:       available,
 			wantOK:        true,
 			wantLoaded:    false,
@@ -88,7 +90,7 @@ func TestClaimedProviderMatrix(t *testing.T) {
 			name:          "claimed module switch off with stale active status",
 			recordEnabled: true,
 			moduleOn:      false,
-			status:        modapi.InstallationProviderStatus{Authority: modapi.ModuleOwnershipClaimed, Matched: true, Enabled: true, Active: true, Provider: matchedProvider},
+			status:        modapi.InstallationProviderStatus{Authority: string(modapi.ModuleOwnershipClaimed), Matched: true, Enabled: true, Active: true, Provider: matchedProvider},
 			inAvail:       available,
 			wantOK:        true,
 			wantLoaded:    false,
@@ -98,7 +100,7 @@ func TestClaimedProviderMatrix(t *testing.T) {
 			name:          "claimed extension disabled with stale active status",
 			recordEnabled: false,
 			moduleOn:      true,
-			status:        modapi.InstallationProviderStatus{Authority: modapi.ModuleOwnershipClaimed, Matched: true, Enabled: true, Active: true, Provider: matchedProvider},
+			status:        modapi.InstallationProviderStatus{Authority: string(modapi.ModuleOwnershipClaimed), Matched: true, Enabled: true, Active: true, Provider: matchedProvider},
 			inAvail:       available,
 			wantOK:        true,
 			wantLoaded:    false,
@@ -108,7 +110,7 @@ func TestClaimedProviderMatrix(t *testing.T) {
 			name:          "claimed module switch off",
 			recordEnabled: true,
 			moduleOn:      false,
-			status:        modapi.InstallationProviderStatus{Authority: modapi.ModuleOwnershipClaimed, Matched: true, Enabled: false, Active: false, Provider: matchedProvider},
+			status:        modapi.InstallationProviderStatus{Authority: string(modapi.ModuleOwnershipClaimed), Matched: true, Enabled: false, Active: false, Provider: matchedProvider},
 			inAvail:       available,
 			wantOK:        true,
 			wantLoaded:    false,
@@ -118,7 +120,7 @@ func TestClaimedProviderMatrix(t *testing.T) {
 			name:          "unclaimed legacy rejected",
 			recordEnabled: true,
 			moduleOn:      true,
-			status:        modapi.InstallationProviderStatus{Authority: modapi.ModuleOwnershipLegacy, Matched: false},
+			status:        modapi.InstallationProviderStatus{Authority: string(modapi.ModuleOwnershipLegacy), Matched: false},
 			inAvail:       available,
 			wantOK:        false,
 			wantAvail:     available,
@@ -127,7 +129,7 @@ func TestClaimedProviderMatrix(t *testing.T) {
 			name:          "frozen rejected",
 			recordEnabled: true,
 			moduleOn:      true,
-			status:        modapi.InstallationProviderStatus{Authority: modapi.ModuleOwnershipFrozen, Matched: false},
+			status:        modapi.InstallationProviderStatus{Authority: string(modapi.ModuleOwnershipFrozen), Matched: false},
 			inAvail:       available,
 			wantOK:        false,
 			wantAvail:     available,
@@ -136,7 +138,7 @@ func TestClaimedProviderMatrix(t *testing.T) {
 			name:          "unmatched target rejected",
 			recordEnabled: true,
 			moduleOn:      true,
-			status:        modapi.InstallationProviderStatus{Authority: modapi.ModuleOwnershipClaimed, Matched: false, Provider: matchedProvider},
+			status:        modapi.InstallationProviderStatus{Authority: string(modapi.ModuleOwnershipClaimed), Matched: false, Provider: matchedProvider},
 			inAvail:       available,
 			wantOK:        false,
 			wantAvail:     available,
@@ -146,7 +148,7 @@ func TestClaimedProviderMatrix(t *testing.T) {
 			recordEnabled: true,
 			moduleOn:      true,
 			status: modapi.InstallationProviderStatus{
-				Authority: modapi.ModuleOwnershipClaimed, Matched: true, Enabled: true, Active: true,
+				Authority: string(modapi.ModuleOwnershipClaimed), Matched: true, Enabled: true, Active: true,
 				Provider: &modapi.InstallationProvider{Extension: "health", StorageKey: "health", InstallationGeneration: installedAt.UnixMicro() - 1},
 			},
 			inAvail:   available,
@@ -158,7 +160,7 @@ func TestClaimedProviderMatrix(t *testing.T) {
 			recordEnabled: true,
 			moduleOn:      true,
 			status: modapi.InstallationProviderStatus{
-				Authority: modapi.ModuleOwnershipClaimed, Matched: true, Enabled: true, Active: true,
+				Authority: string(modapi.ModuleOwnershipClaimed), Matched: true, Enabled: true, Active: true,
 				Provider: &modapi.InstallationProvider{Extension: "health", StorageKey: "other", InstallationGeneration: installedAt.UnixMicro()},
 			},
 			inAvail:   available,
@@ -214,6 +216,48 @@ func TestDeclaredProvider(t *testing.T) {
 	for _, id := range []string{"health", "unknown"} {
 		if got := moduleslot.DeclaredProvider(id); got != (assistantwire.IntegrationModuleProvider{}) {
 			t.Fatalf("DeclaredProvider(%q) = %+v, want zero", id, got)
+		}
+	}
+}
+
+func TestInstalledProviderModule(t *testing.T) {
+	if m, ok := moduleslot.InstalledProviderModule("imessage"); !ok || m.ID != "imessage" || len(m.Contributions) != 1 || m.Contributions[0] != "connectors/imessage" {
+		t.Fatalf("InstalledProviderModule(imessage) = (%+v, %v)", m, ok)
+	}
+
+	// Register a retired built-in provider contract like modules/all does, and restore afterward.
+	saved := make(map[string]extension.RetiredBuiltin)
+	for _, id := range extension.RetiredBuiltinIDs() {
+		manifest, _ := extension.RetiredBuiltinManifest(id)
+		evidence, _ := extension.RetiredBuiltinEvidence(id)
+		entry := extension.NewRetiredBuiltin(manifest, evidence...)
+		if contribs, ok := extension.RetiredModuleContributions(id); ok {
+			entry = entry.WithModuleContributions(contribs...)
+		}
+		saved[id] = entry
+	}
+	t.Cleanup(func() { extension.SetRetiredBuiltins(saved, nil) })
+
+	extension.SetRetiredBuiltins(map[string]extension.RetiredBuiltin{
+		"github": extension.NewRetiredBuiltin(json.RawMessage(`{"id":"github"}`)).WithModuleContributions("connectors/github"),
+		"plain":  extension.NewRetiredBuiltin(json.RawMessage(`{"id":"plain"}`)),
+	}, nil)
+
+	m, ok := moduleslot.InstalledProviderModule("github")
+	if !ok || m.ID != "github" || m.RequiresHTTP || len(m.Contributions) != 1 || m.Contributions[0] != "connectors/github" {
+		t.Fatalf("InstalledProviderModule(github) = (%+v, %v)", m, ok)
+	}
+	withConnector := &extension.Manifest{
+		ID:          "github",
+		Contributes: map[string]json.RawMessage{"connectors": json.RawMessage(`[{"id":"github","name":"GitHub","capabilities":["status"]}]`)},
+	}
+	withoutConnector := &extension.Manifest{ID: "github", Contributes: map[string]json.RawMessage{}}
+	if !moduleslot.ProvidesModule(m, withConnector) || moduleslot.ProvidesModule(m, withoutConnector) {
+		t.Fatalf("ProvidesModule(github) did not gate on connectors/github")
+	}
+	for _, id := range []string{"", "unknown", "health", "plain"} {
+		if got, ok := moduleslot.InstalledProviderModule(id); ok || got.ID != "" {
+			t.Fatalf("InstalledProviderModule(%q) = (%+v, %v), want zero/false", id, got, ok)
 		}
 	}
 }

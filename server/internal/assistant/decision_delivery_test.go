@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -72,7 +73,7 @@ func TestDecisionTextCardDelivery(t *testing.T) {
 					v.BackgroundSupervisor = ""
 				})
 				if tc.supervisor == "missing" {
-					if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Supervisor = ""; return true }); err != nil {
+					if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.Supervisor = ""; return true }); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -187,7 +188,7 @@ func TestDecisionTextCardDelivery(t *testing.T) {
 			if tc.stop != nil && tc.name != "retryable refusal" {
 				found := false
 				for _, g := range pendingFor(s, todo.ID) {
-					if g.Kind == sigIdle && strings.Contains(g.Key, "undelivered|") && strings.Contains(g.Detail, words) {
+					if g.Kind == supervisequeue.SigIdle && strings.Contains(g.Key, "undelivered|") && strings.Contains(g.Detail, words) {
 						found = true
 					}
 				}

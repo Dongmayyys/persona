@@ -169,6 +169,7 @@ class Store:
         fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
         os.close(fd)
         self._lock = threading.RLock()  # create_outbound_delivery reads while it writes.
+        self._wal_checkpoint_pending = False
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA secure_delete = ON")
@@ -242,6 +243,8 @@ class Store:
             ("read_position", "INTEGER NOT NULL DEFAULT 0"),
             ("last_position", "INTEGER NOT NULL DEFAULT 0"),
             ("estimate", "INTEGER NOT NULL DEFAULT 0"),
+            ("unpushed_checked_at", "REAL NOT NULL DEFAULT 0"),
+            ("unpushed_checked_pos", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if col not in columns:
                 self._db.execute("ALTER TABLE chats ADD COLUMN %s %s" % (col, ddl))
@@ -326,17 +329,36 @@ class Store:
                     "UPDATE trusted_requests SET account = ? WHERE id = ? AND account = ''", (owner, req_id),
                 )
 
+    @property
+    def wal_checkpoint_pending(self):
+        with self._lock:
+            return self._wal_checkpoint_pending
+
     def _checkpoint_wal(self):
-        """Truncate the WAL sidecar so deleted plaintext does not linger in larkx.db-wal after pruning. Best effort:
-        a concurrent reader or a filesystem without WAL must not break pruning or shutdown."""
+        """Truncate the WAL sidecar so deleted plaintext does not linger in larkx.db-wal after pruning.
+
+        Returns True when SQLite reports busy == 0 (WAL truncated), False when a concurrent reader blocked
+        truncation or a SQLite error occurred.
+        """
         try:
-            self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            row = self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
         except sqlite3.Error:
-            pass
+            return False
+        return row is not None and int(row[0]) == 0
+
+    def flush_wal_checkpoint(self):
+        """Retry a deferred WAL truncation once readers release their snapshots. True when no truncation is pending."""
+        with self._lock:
+            if not self._wal_checkpoint_pending:
+                return True
+            ok = self._checkpoint_wal()
+            self._wal_checkpoint_pending = not ok
+            return ok
 
     def close(self):
         with self._lock:
-            self._checkpoint_wal()
+            ok = self._checkpoint_wal()
+            self._wal_checkpoint_pending = not ok
             self._db.close()
 
     def _all(self, sql, *args):
@@ -521,7 +543,26 @@ class Store:
     def mute_chat(self, chat, mute, checked_at):
         if mute not in ("muted", "normal", "unknown"):
             raise ValueError("unknown chat mute state")
-        self._do("UPDATE chats SET mute = ?, checked_at = ? WHERE id = ?", mute, checked_at, chat)
+        self._do(
+            "UPDATE chats SET mute = ?, checked_at = ?, unpushed_checked_at = ? WHERE id = ?",
+            mute, checked_at, checked_at, chat,
+        )
+
+    def note_unpushed_checked(self, rows):
+        """Batch-record (chat_id, checked_at, last_position) after checking or closing unpushed message gaps."""
+        params = [
+            (float(checked_at), max(0, int(last_pos or 0)), str(cid))
+            for cid, checked_at, last_pos in rows if cid
+        ]
+        if not params:
+            return
+        with self._lock:
+            self._db.executemany(
+                "UPDATE chats SET unpushed_checked_at = ?,"
+                " unpushed_checked_pos = MAX(unpushed_checked_pos, ?) WHERE id = ?",
+                params,
+            )
+            self._db.commit()
 
     def record_incoming_unread(self, chat, position):
         pos = max(0, int(position or 0))
@@ -720,6 +761,25 @@ class Store:
         row = self._one("SELECT MAX(position) AS p FROM messages WHERE history_only = 0 AND chat = ?", chat)
         return (row or {}).get("p") or 0
 
+    def newest_positions(self, chats):
+        """Return {chat_id: newest positive non-history position} for chats in one indexed query."""
+        ids = [str(c) for c in dict.fromkeys(chats) if c]
+        if not ids:
+            return {}
+        out = {}
+        for i in range(0, len(ids), 200):
+            chunk = ids[i:i + 200]
+            marks = ",".join("?" for _ in chunk)
+            for row in self._all(
+                "SELECT chat, MAX(position) AS p FROM messages"
+                " WHERE history_only = 0 AND chat IN (%s) GROUP BY chat" % marks,
+                *chunk,
+            ):
+                pos = int(row.get("p") or 0)
+                if pos > 0:
+                    out[row["chat"]] = pos
+        return out
+
     def after(self, seq, limit):
         """Up to limit messages kept after row seq, in the order they were kept."""
         return [_message(r) for r in self._all("SELECT * FROM messages WHERE history_only = 0 AND seq > ? ORDER BY seq LIMIT ?", seq, limit)]
@@ -744,7 +804,12 @@ class Store:
                 self._db.execute(_FORGET)
             self._db.execute("DELETE FROM reactions WHERE id NOT IN (SELECT id FROM messages)")
             # A kept delivery is what stops a second handover of its ref, so every state outlives the hub's retries.
-            self._db.execute("DELETE FROM outbound_deliveries WHERE deadline < ?", (time.time() - 86400,))
+            # Keep one whose send still has no result: after a restart or a cross-day re-entry the same ref must not
+            # be handed to the sender again, even past the one-day window. The sends row is the associated channel claim.
+            self._db.execute(
+                "DELETE FROM outbound_deliveries WHERE deadline < ?"
+                " AND NOT EXISTS (SELECT 1 FROM sends WHERE key = outbound_deliveries.ref AND result IS NULL)",
+                (time.time() - 86400,))
             self._db.execute("DELETE FROM outbound_echoes WHERE ref NOT IN (SELECT ref FROM outbound_deliveries)")
             self._db.execute(
                 "DELETE FROM pending_reactions WHERE COALESCE(NULLIF(target, ''), request) NOT IN (SELECT id FROM messages)"
@@ -764,9 +829,10 @@ class Store:
             self._db.commit()
             if gone > 0:
                 self._db.execute("VACUUM")
-            # VACUUM rebuilds the main file, but in WAL mode the deleted frames can still sit in the -wal sidecar.
-            # Truncate it so neither file keeps pruned plaintext on disk.
-            self._checkpoint_wal()
+            if gone > 0 or self._wal_checkpoint_pending:
+                # VACUUM rebuilds the main file, but in WAL mode deleted frames can still sit in the -wal sidecar.
+                # Verify busy == 0; when a reader blocks truncation, keep it pending for the next prune/flush/close.
+                self._wal_checkpoint_pending = not self._checkpoint_wal()
             return gone
 
     def owner_reactions(self, ids, account=""):
@@ -798,6 +864,17 @@ class Store:
     def name(self, key):
         row = self._one("SELECT name FROM names WHERE id = ?", key)
         return row["name"] if row else ""
+
+    def find_names(self, query):
+        """Exact case-insensitive match by id or name in the local names cache."""
+        q = str(query or "").strip()
+        if not q:
+            return []
+        rows = self._all(
+            "SELECT id, name FROM names WHERE lower(id) = lower(?) OR lower(name) = lower(?) LIMIT 5",
+            q, q,
+        )
+        return [(r["id"], r["name"]) for r in rows]
 
     def command_thread(self, group, chat, thread, now, ttl_seconds, reset):
         """Keep the active thread until its fixed lifetime ends, or replace it on reset."""

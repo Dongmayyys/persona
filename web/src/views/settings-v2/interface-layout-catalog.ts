@@ -754,6 +754,13 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         defaultVisibility: "pinned",
       },
       {
+        id: "core/usage.hide-accounts",
+        titleKey: "settings-ui-layout.item_usage_hide_accounts",
+        descKey: "settings-ui-layout.item_usage_hide_accounts_desc",
+        icon: "eye-off",
+        defaultVisibility: "hidden",
+      },
+      {
         id: "core/usage.view-toggle",
         titleKey: "settings-ui-layout.item_usage_view_toggle",
         descKey: "settings-ui-layout.item_usage_view_toggle_desc",
@@ -2204,6 +2211,23 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     items: [],
   },
   {
+    id: "core/link-routing",
+    domain: "chat",
+    scene: "chat",
+    containerKind: "ordered_pinned",
+    owner: "ui_placements",
+    common: true,
+    titleKey: "settings-ui-layout.slot_link_routing",
+    descKey: "settings-ui-layout.slot_link_routing_desc",
+    icon: "link",
+    clients: ["web"],
+    variants: [],
+    items: [
+      { id: "core/link-routing.choose-machine", titleKey: "settings-ui-layout.item_link_routing_choose_machine", descKey: "settings-ui-layout.item_link_routing_choose_machine_desc", icon: "machine", defaultVisibility: "hidden", neverInMenu: true, unordered: true, common: true },
+      { id: "core/link-routing.remember-rule", titleKey: "settings-ui-layout.item_link_routing_remember_rule", descKey: "settings-ui-layout.item_link_routing_remember_rule_desc", icon: "check", defaultVisibility: "hidden", neverInMenu: true, unordered: true, common: true },
+    ],
+  },
+  {
     id: "core/messages.workspace-toolbar",
     domain: "chat",
     scene: "messages",
@@ -2392,6 +2416,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       { id: "core/files.preview-port", titleKey: "settings-ui-layout.item_file_preview_port", descKey: "settings-ui-layout.item_file_preview_port_desc", icon: "web", defaultVisibility: "pinned" },
       { id: "core/files.archive-entry-download", titleKey: "settings-ui-layout.item_file_archive_download", descKey: "settings-ui-layout.item_file_archive_download_desc", icon: "download", defaultVisibility: "pinned" },
       { id: "core/files.archive-filter", titleKey: "settings-ui-layout.item_file_archive_filter", descKey: "settings-ui-layout.item_file_archive_filter_desc", icon: "filter", defaultVisibility: "pinned" },
+      { id: "core/files.preview-signins", titleKey: "machines-browserlogins.layout_item_preview_signins", descKey: "machines-browserlogins.layout_item_preview_signins_desc", icon: "lock", defaultVisibility: "hidden" },
     ],
   },
   {

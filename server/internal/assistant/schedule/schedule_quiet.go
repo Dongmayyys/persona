@@ -159,7 +159,7 @@ func (c *Component) ToolScheduleRunQuiet(ctx context.Context, machine, self stri
 }
 
 // scheduledQuietRoundOf checks whether session on machine is currently in a live scheduled round that may end quietly.
-// Unlike scheduledRoundOf (which stays strict for StartGrant), automated non-user messages merged into the turn do not
+// Unlike scheduledRoundOf (which stays strict for round provenance), automated non-user messages merged into the turn do not
 // strip the run of its quiet identity, while human user input, images, non-run turns and expired rounds are still refused.
 func (c *Component) scheduledQuietRoundOf(ctx context.Context, machine, session string) (Task, schedRound, bool) {
 	r, ok := c.LiveRound(machine, session, time.Now())
@@ -212,7 +212,7 @@ func (c *Component) quietRunTurn(ctx context.Context, machine string, sess proto
 			return quietRunCall{}, false
 		}
 	}
-	main, known := c.host.KnownMain(ctx)
+	main, known := c.knownMain(ctx)
 	if !known || !assistantwire.QuietTaskFinish(sess, main) {
 		return quietRunCall{}, false
 	}
@@ -322,20 +322,20 @@ func (c *Component) RecordQuietRun(run ScheduleRun, call quietRunCall, machine s
 	sc.Mu.Unlock()
 	c.host.Logf("task %s run %s: nothing to report: %s", run.RefID, run.ID, call.Summary)
 	c.BroadcastSchedule()
-	c.host.PublishSessions(machine) // the row reads the mark (applyQuietRunUnread)
+	c.publishSessions(machine) // the row reads the mark (applyQuietRunUnread)
 
 	if !shouldAutoArchiveQuietRun(t, run, sess) {
 		return false, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	archived, err := c.host.ArchiveQuietScheduledConversation(ctx, machine, sess.SessionID, sess.Rev, sess.UpdatedAt)
+	archived, err := c.archiveQuietScheduledConversation(ctx, machine, sess.SessionID, sess.Rev, sess.UpdatedAt)
 	if err != nil {
 		c.host.Logf("archive quiet scheduled conversation %s: %v", run.ID, err)
 		return false, err
 	}
 	if archived {
-		c.host.PublishSessions(machine)
+		c.publishSessions(machine)
 	}
 	return archived, nil
 }

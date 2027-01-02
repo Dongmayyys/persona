@@ -7,8 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
+	"github.com/nwverse/persona/server/internal/assistant/leaderdown"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/db"
@@ -16,11 +23,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"slices"
-	"strings"
-	"sync"
-	"testing"
-	"time"
 )
 
 // The usage-limit fallback (#14435, limit_fallback.go) on the conversation-switch rig: real Postgres, the logical
@@ -135,7 +137,7 @@ func limitFallbackBatches(state convswitch.ConversationSwitchState) (fallbacks, 
 	return fallbacks, restores
 }
 func wantLeaderDown(t *testing.T, s *Service, id string, want bool) {
-	if _, ok := s.supervise.pending[sigLeaderDown+"@server/"+id]; ok != want {
+	if _, ok := s.supervise.pending[leaderdown.Kind+"@server/"+id]; ok != want {
 		t.Fatalf("leader_down %s present=%v want %v", id, ok, want)
 	}
 }

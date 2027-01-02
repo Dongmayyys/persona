@@ -1,5 +1,46 @@
 # Lessons: hub / node and networking
 
+## Disk admission must end before remote work (#52848)
+
+A whole maintenance lane can include inference, extension calls, settings reads, index mirrors and provider callbacks.
+A cooperative filesystem lock around that lane then reserves an idle disk while a network response is pending.
+Carry the lock capability separately from a held session. Reacquire only for disk scans and local publication, leave
+work due if a host job wins meanwhile, and validate the original snapshot before writing. A cancellation timer must
+never release a claim underneath an unfinished atomic write. Prove the boundary with a blocked synthetic model and
+an independent nonblocking flock descriptor before releasing the model; an elapsed-time assertion alone misses it.
+Also trace nested persistence helpers: a person-note writer can hide an index mirror inside a nominally local commit.
+Return the persisted snapshot, collect mirrors, and publish them after disk release with the caller context. Test both
+the person and chat callback while blocked; a project-only index test does not exercise compression.
+Group fixtures must opt into the normal selection rule and assert the ingested count and pending compression state
+before waiting for callbacks. Otherwise default-off selection silently creates no work and a timeout tests nothing.
+Releasing a flock is not the same as ending its context: end the phase timer too, then use the caller context for
+remote work. Queue committed index snapshots until after mutation locks release, and test ingestion during a blocked
+mirror. Preserve the disk-phase error marker through scans, test unlocked deadline fallback, and pace failed full
+scans with deduplicated diagnostics rather than silently keeping a tight retry loop.
+A phase deadline must not discard all prefix progress and restart forever: retain a bounded scan cursor and process
+completed candidates outside the claim. Finishing projects is a separate publication path and must reacquire disk
+admission too. Register mirrors as soon as a local side write succeeds, even if a later write can fail. New lock
+protocols need an executable state model with replayable seeds, host contention and cancellation interleavings.
+When publishing under the metadata mutex, do not call a timeline reader that reacquires that mutex to settle its
+zone. Settle under the existing metadata/day lock order and read the settled timeline directly. Bound completion
+tests and cover active, archived and rezoned recent activity so a deadlock repair cannot finish a busy project.
+Keep the scan scheduler's retry decision intact at every caller; a phase marker does not imply an immediate retry.
+A shared post-commit queue must capture context on each event, never borrow the final flusher's context. Test a
+canceled scan overlapping a foreground deletion and both flush orders, retaining cancellation only for its own event.
+
+## Unknown manager capabilities are not disabled modules (#52862)
+
+A retained capability list protects reconnects only after a manager has reported once. On a fresh hub,
+wait before upgrading a realtime client until the expected default manager has a live or valid retained snapshot.
+A wait timing out must return unavailable, including on later retries. Keep manager bus admission independent,
+and treat independently supervised services and registered external managers as expected managers too.
+
+## Check the computers before taking the update snapshot (#52440)
+
+An empty restart interruption list can still leave a computer unable to confirm an idle session.
+Ask before pausing writers, then ask again because the first check leaves the computer free to start work.
+Test both refusals with an empty interruption list and verify that a late refusal reuses the snapshot.
+
 ## Keep selector values in the read-only proof (#49366)
 
 Matching a CLI prefix consumes global options, but their values still need the node's path checks. Keep the original
@@ -349,6 +390,13 @@ credentials with it.
   test that only waits for "two machines" passes without the fix; start merged, mark one pending, and wait for the
   split.
 
+## Keep rejected computers out until their manager lets go
+
+A missing trust row means confirmed. During rejection, mark the computer as leaving before asking its keeper
+to remove it. Undo the mark if that request fails. After removal, keep the block and the pending row until
+credential revocation and trust cleanup succeed. Ordinary removal revokes credentials before deleting the entry
+so a failed revocation leaves a target for retry. Exercise the two orders separately.
+
 ## Scope requested reconnects to the peer that closed (2026-12-10, #28449)
 
 An SSH update closes its current RPC peer before waiting for the replacement. Treat that close as planned using a
@@ -600,10 +648,10 @@ has already closed the connection, so over TLS the write returns a bare `net.Err
 connection"). Retrying the whole operation on a new login sends the search again, and the server ends that connection
 too: two QQ accounts' `mail_search` failed on every try with `fetch: use of closed network connection`, and nothing
 was logged. What a try already got (the search's UIDs) has to survive into the retry, so the retry only does what
-failed (`listOne` in `server/extensions/mail/imap_list.go`). Tell a dead connection by `Client.State() ==
+failed (`listOne` in `extensions/mail/internal/mail/imap_list.go`). Tell a dead connection by `Client.State() ==
 ConnStateLogout`: the reader sets it before it fails the waiting commands, so a command that failed sees it already,
 and `Client.Close()` then returns the reader's own error, the reason to log. A proxy that closes after a chosen tagged
-answer reproduces it (`server/extensions/mail/program/closed_conn_test.go`).
+answer reproduces it (`extensions/mail/internal/program/closed_conn_test.go`).
 
 ## Under a full-tunnel VPN the default route's address is the tunnel's (#11125)
 
@@ -2563,7 +2611,7 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
   outside. Test through Node RPC with actual temporary links and no creation.
 - **Literal checks don't stop links**: `stat` / `file` only checked whether the resolved string contained `/Library/Mobile Documents`; a `~/x` symlink into iCloud still reached `os.Stat`, hanging the batch on a locked Mac.
 - **`filepath.EvalSymlinks` isn't enough**: it `Lstat`s component by component; after following a link into iCloud it stats the next component there, so checks after return are too late.
-  Walk components ourselves (`realPath` in `node/pathguard.go`), checking `offLimits` before each `Lstat`; lowercase comparisons because macOS is case-insensitive by default.
+  Walk components ourselves (`Guard.RealPath` in `node/secgate/paths/pathguard.go`), checking `Guard.OffLimits` before each `Lstat`; lowercase comparisons because macOS is case-insensitive by default.
 - **One hung stat mustn't stall the batch**: network drives and sleeping disks hang too. `statPaths` runs 8 concurrently, waits at most 3 seconds overall, and treats nonresponses as `missing`.
 
 ## Verify saved settings on the wire (#7100)
@@ -2689,7 +2737,7 @@ Official extension catalogs embed payload and signatures in one document. Reject
 - Rule: **user sessions outliving their initiating request, connection, or daemon belong in their own transient units** (Linux: `systemd-run --user --unit=…`, fallback `setsid` without user bus).
   Linux `setsid` detaches process groups, not cgroups; default `KillMode=control-group` (Persona hub/node units don't set `KillMode`) kills all same-cgroup processes on service stop/restart.
 - How Persona currently meets this (code review and real-machine checks, 2026-11-04):
-  - herdr server and all panes / Agents: `launchHerdrServer` (`server/internal/node/herdrstart_unix.go`) detects `systemd/private` under `XDG_RUNTIME_DIR` and available `systemd-run`,
+  - herdr server and all panes / Agents: `LaunchServer` (`server/internal/node/agentexec/termhost/herdr/launcher_unix.go`) detects `systemd/private` under `XDG_RUNTIME_DIR` and available `systemd-run`,
     then launches `systemd-run --user --quiet --collect --unit=persona-herdr-server` into that unit's cgroup, unaffected by hub/node stop or update;
     environments without user systemd (containers etc.) fall back to `setsid`. Real `personad.service` cgroup contained only hub, local `node --stdio`, and `assistant`, no herdr, claude, codex.
   - node self-update rollback: `nodeupdate/watch.go` uses `systemd-run --user --unit=persona-node-update-<id>` ("persona-link passive mode and node service" above).
@@ -3000,7 +3048,8 @@ Explicit `docker.io` references use the same `registry-1.docker.io` API endpoint
 Hub self-update downloaded node binaries only for machines whose platforms were known at that moment. Later-added machines, or never-connected machines with empty os / arch during update, had platforms absent from downloads.
 The release manifest is read only during self-update, with no later fallback: `nodeBinary` in `internal/devices` searches only local `~/.persona/bin/nodes/`, returning
 "hub has no personad for `<os>/<arch>`" if absent; repeated Redeploy fails. If an old platform binary remains from the previous release, it sends that old version and mismatch persists.
-Now download every platform in the release manifest (four, matching `deploy.sh` and images); the hub platform's node binary is the same as hub itself, so reuse that download.
+The first fix downloaded every platform in the release manifest. Since the manager fetches a missing platform from the release itself (`internal/devices/packages.go`), self-update downloads only
+the deployed platforms again (#52680), and sets aside the builds of an earlier update that it does not replace: that second half of the failure does not go away with the fallback.
 For any download/build list derived from current runtime state, consider objects appearing only after update.
 
 The same applies to independent assistants in Web development builds (#30851). A live connection list misses
@@ -4479,3 +4528,11 @@ rejects as a reused id — escaped earlier unit tests because the node side and 
 fakes that did not enforce each other's rules. Test restarts across the real node and the real manager over a shared
 store, and wait for reply-write completion (`rpc.AfterReplyErr`) before forgetting recovery state so a broken write does
 not drop the timestamp before the runtime hears its answer.
+
+## A dump that outlives its writer pause shares the database with a starting manager (#52587)
+
+`pg_dump` holds `ACCESS SHARE` on every table until it finishes. Once the development backup exported after writers
+resumed, the assistant started during the dump and crash-looped: `InstallHealthAuthorityGuards` ran `DROP TRIGGER IF EXISTS`
+on every start, which needs `ACCESS EXCLUSIVE` even with nothing to drop. Use `CREATE OR REPLACE TRIGGER`, and look up a
+name before dropping it. `TestManagerStartsWhileADumpHoldsItsTables` runs the startup with every table held. The reverse also
+bites: a queued exclusive lock blocks the dump behind it, so bound the dump's lock wait.

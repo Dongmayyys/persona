@@ -5,12 +5,13 @@
 package briefs
 
 import (
+	"slices"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db/todohistory"
 	"github.com/nwverse/persona/server/internal/proto"
-	"slices"
-	"time"
 )
 
 // Package briefs owns the task brief book: the briefs themselves, each to-do's link to one, their locks, the order of
@@ -391,6 +392,15 @@ func (b TaskBrief) ScopeRevision() time.Time {
 		}
 	}
 	return at
+}
+
+// HandoffRevision names the brief and its last scope change in a handoff, whose reader then sees that either is another by
+// now. It is empty for a task without a brief.
+func (b *TaskBrief) HandoffRevision() string {
+	if b == nil {
+		return ""
+	}
+	return b.ID + "@" + b.ScopeRevision().UTC().Format(time.RFC3339Nano)
 }
 
 // ScopeCount counts the scope changes including the history summary's rounds.

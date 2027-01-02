@@ -6,8 +6,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+
 	"github.com/nwverse/persona/server/internal/host"
 	claudeexec "github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -64,6 +70,12 @@ type rewindOpts struct {
 	ReportCut bool `json:"report_cut,omitempty"`
 }
 
+func (o rewindOpts) request() nodeassistant.RewindRequest {
+	return nodeassistant.RewindTo(o.TargetItemID, o.Prompt, o.Occurrence, o.PromptsAfter).
+		Expect(o.ExpectedHistory, o.ExpectedBoundary).
+		Confirm(o.Restore, o.Reason, o.Stop, o.ReportCut)
+}
+
 // runtimeParams is o as a runtime connection takes it.
 func (o rewindOpts) runtimeParams(id, restore string) map[string]any {
 	params := map[string]any{"session_id": id, "restore": restore}
@@ -101,44 +113,33 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 		return nil, err
 	}
 	if o.Stop && n.isAssistantSession(id) {
-		n.cancelAssistantRecovery(id) // as Stop does: a resend that waits for the lock gives up instead of going first
+		n.seat().CancelRecovery(id) // as Stop does: a resend that waits for the lock gives up instead of going first
 	}
 	// Typing into the pane: one thing at a time (a message sent meanwhile would land in the panel).
 	defer n.execution().Writes().Take(id)()
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return nil, err
 	}
-	if isGuest, _, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
+	if isGuest, _, _, _, _ := n.guests(nil).Resolve(id, ""); isGuest {
 		return nil, rewindError(rewindUnsupported, "Guest conversations cannot be rewound.")
 	}
 	if n.isAssistantSession(id) {
 		return n.rewindAssistant(ctx, id, o)
 	}
-	if s, h, ok := n.runtimes.rowOf(id); ok {
-		h.mu.Lock()
-		supported := h.hello.Caps.Rewind
-		h.mu.Unlock()
-		// Files only where the row offers them (capabilities.rewind_code, from what the runtime's agent can do).
-		code := s.Capabilities != nil && s.Capabilities.RewindCode != nil && *s.Capabilities.RewindCode
-		if !supported || s.IsSubagent || strings.Contains(id, subagentSep) || o.Restore != RestoreConversation && !code ||
-			s.Capabilities != nil && s.Capabilities.Rewind != nil && !*s.Capabilities.Rewind {
-			return nil, rewindError(rewindUnsupported, "This session does not support the requested rewind.")
-		}
-		if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked || s.Status == proto.StatusOffline {
-			return nil, rewindError(rewindBusy, "Wait for the session to become idle before rewinding.")
-		}
-		if n.runtimes.activeCompaction(id) != nil {
-			return nil, rewindError(rewindBusy, "Wait for compaction to finish before rewinding.")
+	if s, h, ok := n.runtimes.RowOf(id); ok {
+		supported := h.Facts().Hello().Caps.Rewind
+		if err := o.request().CheckRuntime(s, false, supported, strings.Contains(id, stream.SubagentSep), n.runtimes.Compacting(id)); err != nil {
+			return nil, err
 		}
 		cctx, cancel := context.WithTimeout(ctx, rewindTotalLimit)
 		defer cancel()
-		roGen, roCapGen := h.currentProfileGen(), h.currentCapGen()
+		roGen, roCapGen := h.CurrentProfileGen(), h.CurrentCapGen()
 		rewindRO, roErr := n.readonlyActionGate(cctx, h, id, roGen, roCapGen, false, false, nil, "", false)
 		if roErr != nil {
 			return nil, roErr
 		}
 		if rewindRO && o.Restore != RestoreConversation {
-			return nil, readonlyStartUnsupported()
+			return nil, termflow.ReadonlyStartUnsupported()
 		}
 		launcher := ""
 		if n.state != nil {
@@ -154,24 +155,15 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 		} else if err := n.limitTurnParams(cctx, h, id, launcher, params, false, true); err != nil {
 			return nil, err
 		}
-		n.invalidateRuntimeReadFlights(id)
-		defer n.invalidateRuntimeReadFlights(id)
-		if _, lateErr := n.readonlyActionGate(cctx, h, id, roGen, roCapGen, rewindRO, true, nil, launcher, false); lateErr != nil {
-			return nil, lateErr
-		}
-		var res map[string]any
-		finishAgy := n.runtimes.agyWorkBegin(h, "session.rewind", id)
-		err := h.peer.Call(cctx, "session.rewind", params, &res)
-		finishAgy(err, false)
-		return res, err
+		return n.callRuntimeRewind(cctx, h, id, params, roGen, roCapGen, rewindRO, launcher)
 	}
-	if n.enforcedReadonlyRuntimeOf(id) != "" || n.runtimes.isPendingReadonly(n.readonlySessionIDs(nil, id)...) {
-		return nil, readonlyStartUnsupported()
+	if n.enforcedReadonlyRuntimeOf(id) != "" || n.runtimes.IsPendingReadonly(n.readonlySessionIDs(nil, id)...) {
+		return nil, termflow.ReadonlyStartUnsupported()
 	}
-	if _, known := n.codexSource(id); known {
+	if _, known := n.codexPool.Source(id); known {
 		return n.rewindCodex(ctx, id, o)
 	}
-	pane, err := n.paneFor(ctx, id)
+	pane, err := n.terminalRoutes().PaneFor(ctx, id)
 	if err != nil {
 		return nil, rewindError(rewindUnsupported, "这个会话没有在终端里运行，不能回退。")
 	}
@@ -180,7 +172,7 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 	if !ok {
 		return nil, rewindError(rewindUnsupported, "只有 Claude 会话能回退。")
 	}
-	if !n.canTypeText(pane) {
+	if !n.paneIO().CanTypeText(pane) {
 		return nil, rewindError(rewindUnsupported, "这台电脑的终端不能输入文字，没法打开回退界面。")
 	}
 	switch a.AgentStatus {
@@ -218,7 +210,7 @@ func (h rewindHost) ReadPane(ctx context.Context, pane string) (string, error) {
 
 func (h rewindHost) ReadInput(ctx context.Context, pane string) (string, error) {
 	if !h.n.plainScreen(pane) {
-		if s, err := h.n.readPaneANSI(ctx, pane, "visible", 60); err == nil {
+		if s, err := h.n.ReadPaneANSI(ctx, pane, "visible", 60); err == nil {
 			return s, nil
 		}
 	}
@@ -226,11 +218,11 @@ func (h rewindHost) ReadInput(ctx context.Context, pane string) (string, error) 
 }
 
 func (h rewindHost) SendKeys(ctx context.Context, pane string, keys ...string) error {
-	return h.n.sendKeys(ctx, pane, keys...)
+	return h.n.paneIO().SendKeys(ctx, pane, keys...)
 }
 
 func (h rewindHost) SendText(ctx context.Context, pane, text string) error {
-	return h.n.sendText(ctx, pane, text)
+	return h.n.paneIO().SendText(ctx, pane, text)
 }
 
 func (h rewindHost) Refusal(code, message, draft string) error {
@@ -238,11 +230,11 @@ func (h rewindHost) Refusal(code, message, draft string) error {
 	if draft != "" {
 		data["draft"] = draft
 	}
-	return refusal(code, message, data)
+	return sessionexec.Refusal(code, message, data)
 }
 
 func (h rewindHost) RewindFile(id string) (*transcript.File, error) {
-	return h.n.file(id)
+	return h.n.files().Open(id)
 }
 
 func (h rewindHost) AsListed(id, prompt string, occurrence int, promptsAfter *int) (int, *int) {
@@ -262,11 +254,11 @@ func (n *Node) asListed(id string, o rewindOpts) rewindOpts {
 	if o.PromptsAfter == nil {
 		return o
 	}
-	f, err := n.file(id)
+	f, err := n.files().Open(id)
 	if err != nil {
 		return o
 	}
-	n.refresh(id, f)
+	n.output().Refresh(id, f)
 	if occ, after, ok := f.AsListed(o.Prompt, o.Occurrence, *o.PromptsAfter); ok {
 		o.Occurrence, o.PromptsAfter = occ, &after
 	}
@@ -281,12 +273,12 @@ func (n *Node) forgetRewound(id string, o rewindOpts) {
 }
 
 func (n *Node) forgetRewoundAt(id string, o rewindOpts, targetUUID string) {
-	f, err := n.file(id)
+	f, err := n.files().Open(id)
 	if err != nil {
 		return
 	}
-	n.refresh(id, f) // the lines written up to now are known to the tree, and pushed first
-	mu := n.pushLock(id)
+	n.output().Refresh(id, f) // the lines written up to now are known to the tree, and pushed first
+	mu := n.output().Lock(id)
 	mu.Lock()
 	defer mu.Unlock()
 	var (
@@ -311,11 +303,24 @@ func (n *Node) applyRewound(id string, f *transcript.File, span transcript.Span)
 	// The session list's quick read is told too, and reads the file again at once: its last words, and an API error
 	// in them, may be the rewound turn's.
 	path := f.Where()
-	m := n.transcriptMetaCache.Metas().Value(path)
-	m.rewound, m.mtime, m.readAt = f.RewoundLines(), time.Time{}, time.Time{}
-	n.transcriptMetaCache.Metas().Put(path, m)
+	n.metadata().RewindLocked(path, f)
 	n.mu.Unlock()
 	if watched {
-		n.pushItems(id, nil, span)
+		n.output().Push(id, nil, span)
 	}
+}
+
+// callRuntimeRewind checks the exact profile and capability generations again
+// just before handing the mutation to the runtime.
+func (n *Node) callRuntimeRewind(ctx context.Context, h *runtimeowner.Conn, id string, params map[string]any, roGen, roCapGen uint64, rewindRO bool, launcher string) (map[string]any, error) {
+	n.invalidateRuntimeReadFlights(id)
+	defer n.invalidateRuntimeReadFlights(id)
+	if _, err := n.readonlyActionGate(ctx, h, id, roGen, roCapGen, rewindRO, true, nil, launcher, false); err != nil {
+		return nil, err
+	}
+	var res map[string]any
+	finish := n.runtimes.AgyWorkBegin(h, "session.rewind", id)
+	err := h.Peer().Call(ctx, "session.rewind", params, &res)
+	finish(err, false)
+	return res, err
 }

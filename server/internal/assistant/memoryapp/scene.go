@@ -132,10 +132,6 @@ func FromWire(w wire.MemoryEntry) (Entry, bool, map[string]int) {
 	if w.Topic == "" && len(w.Subjects) > 0 {
 		w.Topic = w.Subjects[0]
 	}
-	if w.SpeakerVerified != nil {
-		verified := *w.SpeakerVerified
-		w.SpeakerVerified = &verified
-	}
 	// Only the validated applicability blocks survive the wire boundary.
 	w.Where, w.Who, w.When = nil, nil, nil
 	return Entry{record: w, where: where, who: who, when: when}, true, drops
@@ -150,7 +146,7 @@ func (e Entry) domain() string {
 	switch {
 	case e.record.OriginSpace == "health" || slices.Contains(e.record.Categories, "health") || slices.Contains(e.record.Subjects, "track:health"):
 		return "health"
-	case e.record.OriginSpace == "life" || slices.Contains(e.record.Subjects, "track:life") || slices.Contains(e.record.Subjects, "track:portrait"):
+	case slices.Contains(e.record.Subjects, "track:life") || slices.Contains(e.record.Subjects, "track:portrait"):
 		return "life"
 	case slices.Contains(e.record.Subjects, "track:work"):
 		return "work"
@@ -159,7 +155,7 @@ func (e Entry) domain() string {
 }
 
 func (e Entry) Guarded(lang string) string {
-	if e.record.SpeakerVerified == nil || *e.record.SpeakerVerified {
+	if e.record.SpeakerVerified != wire.MemorySpeakerVerifiedFalse {
 		return e.record.Text
 	}
 	l := i18n.Lang(lang)
@@ -208,7 +204,11 @@ func (e Entry) Assistant(lang string) proto.AssistantEntry {
 
 // Scene is computed by the hub. A tool or provider may narrow it, never widen it.
 type Scene struct {
-	taskContext     bool
+	taskContext bool
+	// queryCleaned means params.Query already passed ApplyTurnProvenance. Request must not run
+	// envelope cleaning a second time: the owner marker was removed by the first cleaning, so a
+	// pasted owner body that itself starts with an A2A header would otherwise be misclassified.
+	queryCleaned    bool
 	params          wire.MemoryEntriesParams
 	assembly        string
 	receiverDomain  string
@@ -283,7 +283,7 @@ func ResolveAssemblyCallerScene(assemblyRole int, memoryRole, space string, spac
 		return wire.MemoryCallerSceneWorkSpace
 	}
 	if sp != "" {
-		if dom == "life" || dom == "personal" || dom == "health" || (dom == "" && (sp == "life" || sp == "personal" || sp == "health")) {
+		if dom == "life" || dom == "personal" || dom == "health" || (dom == "" && sp == "health") {
 			return wire.MemoryCallerSceneOwnerPrivateSpace
 		}
 		return wire.MemoryCallerSceneWorkSpace
@@ -300,6 +300,15 @@ func ResolveAssemblyCallerScene(assemblyRole int, memoryRole, space string, spac
 
 func (s Scene) WithQuery(query string) Scene {
 	s.params.Query = query
+	return s
+}
+
+// WithCleanedQuery attaches a query that already went through ApplyTurnProvenance. The query is
+// kept verbatim by Request instead of being envelope-cleaned again; callers must only pass the
+// cleaned owner-authored turn query returned alongside the provenance decision.
+func (s Scene) WithCleanedQuery(query string) Scene {
+	s.params.Query = strings.TrimSpace(query)
+	s.queryCleaned = true
 	return s
 }
 

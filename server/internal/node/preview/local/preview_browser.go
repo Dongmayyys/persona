@@ -10,23 +10,21 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"runtime"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/browserhost"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // previewBrowserEnv names a browser to use instead of looking for one.
-const previewBrowserEnv = "PERSONA_CHROME"
+const previewBrowserEnv = browserhost.BrowserEnv
 
 // previewIdle is how long the browser stays after its last tab closed (a reopened preview starts at once).
 var previewIdle = 10 * time.Minute
@@ -38,7 +36,7 @@ var startPreviewBrowserFn = startPreviewBrowser
 const previewTabsMax = 6
 
 // errNoBrowser: this computer has no browser to preview with.
-var errNoBrowser = errors.New("no Chrome, Chromium, Edge or Brave on this computer")
+var errNoBrowser = browserhost.ErrNoBrowser
 
 type browserBin struct {
 	name string // as people know it: "Google Chrome", "Chromium"…
@@ -46,77 +44,35 @@ type browserBin struct {
 }
 
 // browserCandidates are the places a browser is looked for, in order of preference.
-var browserCandidates = func() []browserBin {
-	home, _ := os.UserHomeDir()
-	switch runtime.GOOS {
-	case "darwin":
-		var out []browserBin
-		for _, dir := range []string{"/Applications", filepath.Join(home, "Applications")} {
-			for _, b := range []browserBin{
-				{"Google Chrome", "Google Chrome.app/Contents/MacOS/Google Chrome"},
-				{"Chromium", "Chromium.app/Contents/MacOS/Chromium"},
-				{"Microsoft Edge", "Microsoft Edge.app/Contents/MacOS/Microsoft Edge"},
-				{"Brave", "Brave Browser.app/Contents/MacOS/Brave Browser"},
-				{"Chrome for Testing", "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"},
-				{"Google Chrome Canary", "Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"},
-			} {
-				out = append(out, browserBin{b.name, filepath.Join(dir, b.path)})
-			}
-		}
-		return append(out, playwrightBrowsers(filepath.Join(home, "Library", "Caches", "ms-playwright"))...)
-	case "linux":
-		var out []browserBin
-		for _, b := range []browserBin{
-			{"Google Chrome", "google-chrome-stable"}, {"Google Chrome", "google-chrome"}, {"Chromium", "chromium"},
-			{"Chromium", "chromium-browser"}, {"Microsoft Edge", "microsoft-edge"}, {"Brave", "brave-browser"},
-		} {
-			if p, err := exec.LookPath(b.path); err == nil {
-				out = append(out, browserBin{b.name, p})
-			}
-		}
-		return append(out, playwrightBrowsers(filepath.Join(home, ".cache", "ms-playwright"))...)
-	}
-	return nil
+func browserCandidates() []browserBin {
+	return toLocalBins(browserhost.BrowserCandidates())
 }
 
 // playwrightBrowsers are the Chromium builds Playwright downloaded (a developer's computer often has one), newest
 // first.
 func playwrightBrowsers(cache string) []browserBin {
-	dirs, _ := filepath.Glob(filepath.Join(cache, "chromium-*"))
-	sort.Sort(sort.Reverse(sort.StringSlice(dirs)))
-	var out []browserBin
-	for _, d := range dirs {
-		for _, rel := range []string{
-			"chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-			"chrome-mac/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-			"chrome-mac/Chromium.app/Contents/MacOS/Chromium",
-			"chrome-linux64/chrome", "chrome-linux/chrome",
-		} {
-			out = append(out, browserBin{"Chromium", filepath.Join(d, rel)})
-		}
+	return toLocalBins(browserhost.PlaywrightBrowsers(cache))
+}
+
+func toLocalBins(in []browserhost.BrowserBin) []browserBin {
+	out := make([]browserBin, 0, len(in))
+	for _, b := range in {
+		out = append(out, browserBin{name: b.Name(), path: b.Path()})
 	}
 	return out
 }
 
 // findBrowser is the browser previews run in: PERSONA_CHROME when set, else the first candidate that is there.
 func findBrowser() (browserBin, error) {
-	if p := strings.TrimSpace(os.Getenv(previewBrowserEnv)); p != "" {
-		if executable(p) {
-			return browserBin{strings.TrimSuffix(filepath.Base(p), filepath.Ext(p)), p}, nil
-		}
-		return browserBin{}, fmt.Errorf("%s=%s is not a program", previewBrowserEnv, p)
+	b, err := browserhost.FindBrowser()
+	if err != nil {
+		return browserBin{}, err
 	}
-	for _, b := range browserCandidates() {
-		if executable(b.path) {
-			return b, nil
-		}
-	}
-	return browserBin{}, errNoBrowser
+	return browserBin{name: b.Name(), path: b.Path()}, nil
 }
 
 func executable(p string) bool {
-	st, err := os.Stat(p)
-	return err == nil && !st.IsDir() && st.Mode()&0o111 != 0
+	return browserhost.Executable(p)
 }
 
 // previewProfileDir is the browser's own profile: a sign-in to the dev app is still there next time. It holds those
@@ -126,11 +82,16 @@ var previewProfileDir = func() (string, error) {
 	return localpath.PrivateCacheDir("preview-browser")
 }
 
+// previewWindowSize is the headless window's initial logical size. Each tab then keeps its window in step with
+// its logical viewport through Browser.setWindowBounds (preview.go applyViewport).
+const previewWindowSize = "1280,800"
+
 // browserArgs are the switches the browser runs with: headless, CDP over the pipe, its own profile, nothing that
 // phones home or asks the keychain.
 func browserArgs(profile string) []string {
 	args := []string{
 		"--headless=new", "--remote-debugging-pipe", "--user-data-dir=" + profile,
+		"--window-size=" + previewWindowSize,
 		"--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-component-update",
 		"--disable-default-apps", "--disable-sync", "--disable-extensions", "--metrics-recording-only", "--mute-audio",
 		"--password-store=basic", "--use-mock-keychain", "--force-color-profile=srgb",
@@ -158,6 +119,46 @@ type previewBrowser struct {
 	mu        sync.Mutex
 	pages     map[string]*previewTab // by CDP session
 	targets   map[string]*previewTab // by target id
+	stopMu    sync.Mutex
+	stopHooks []func()
+	stopped   bool
+}
+
+// withStopHooks returns base wrapped so every registered stop hook runs once when the browser stops. It is installed
+// before the exit goroutine starts, so hooks registered later (including after an early exit) still run exactly once.
+func (b *previewBrowser) withStopHooks(base func()) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if base != nil {
+				base()
+			}
+			b.stopMu.Lock()
+			hooks := b.stopHooks
+			b.stopHooks = nil
+			b.stopped = true
+			b.stopMu.Unlock()
+			for _, fn := range hooks {
+				fn()
+			}
+		})
+	}
+}
+
+// addStopHook runs fn once when the browser stops, or immediately if it has already stopped. It never mutates b.stop,
+// so it is safe to call while the exit goroutine may be calling b.stop.
+func (b *previewBrowser) addStopHook(fn func()) {
+	if fn == nil {
+		return
+	}
+	b.stopMu.Lock()
+	if b.stopped {
+		b.stopMu.Unlock()
+		fn()
+		return
+	}
+	b.stopHooks = append(b.stopHooks, fn)
+	b.stopMu.Unlock()
 }
 
 // Host is the node's browser and its tabs. A Host with remote set runs a Persona-managed remote URL browser instead
@@ -170,6 +171,7 @@ type Host struct {
 	idle     *time.Timer
 	closed   bool
 	remote   *remoteHostSettings
+	bridge   *previewInputBridge // active tab bridge; nil for a standalone Host in tests
 }
 
 // remoteHostSettings fixes what a remote URL browser Host differs in: its own profile folder, idle timeout, tab
@@ -421,7 +423,7 @@ func connectBrowser(ctx context.Context, bin browserBin, args []string) (*previe
 	if err != nil {
 		return nil, browserVersion{}, fmt.Errorf("could not start %s: %w", bin.name, err)
 	}
-	b.stop = stop
+	b.stop = b.withStopHooks(stop)
 	b.cdp = newCDPConn(r, w, b.event)
 	sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()

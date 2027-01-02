@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -113,19 +114,19 @@ func TestInboxSignalsLeftOut(t *testing.T) {
 	ctx := context.Background()
 	for _, c := range []struct {
 		name string
-		set  func(t *testing.T, s *Service, todo *Todo, it *record.InboxItem)
+		set  func(t *testing.T, s *Service, todo *todobook.Todo, it *record.InboxItem)
 	}{
-		{"switch off", func(t *testing.T, s *Service, _ *Todo, _ *record.InboxItem) {
+		{"switch off", func(t *testing.T, s *Service, _ *todobook.Todo, _ *record.InboxItem) {
 			setSettings(t, s, func(v *Settings) { v.InboxSignals = nil })
 		}},
-		{"unsupervised task", func(t *testing.T, s *Service, todo *Todo, it *record.InboxItem) {
+		{"unsupervised task", func(t *testing.T, s *Service, todo *todobook.Todo, it *record.InboxItem) {
 			plain, err := s.createTodo(ctx, "写周报", "写周报", "conv1", "")
 			mustDo(t, err)
 			*todo, it.Agent.TodoID = plain, plain.ID
 		}},
-		{"Persona's own send", func(_ *testing.T, _ *Service, _ *Todo, it *record.InboxItem) { it.Agent.SentOf = it.Last }},
-		{"bot chat", func(_ *testing.T, _ *Service, _ *Todo, it *record.InboxItem) { it.Kind = KindBot }},
-		{"linked to no task", func(_ *testing.T, _ *Service, _ *Todo, it *record.InboxItem) { it.Agent.TodoID = "" }},
+		{"Persona's own send", func(_ *testing.T, _ *Service, _ *todobook.Todo, it *record.InboxItem) { it.Agent.SentOf = it.Last }},
+		{"bot chat", func(_ *testing.T, _ *Service, _ *todobook.Todo, it *record.InboxItem) { it.Kind = KindBot }},
+		{"linked to no task", func(_ *testing.T, _ *Service, _ *todobook.Todo, it *record.InboxItem) { it.Agent.TodoID = "" }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, f := newQuietService(t)
@@ -166,11 +167,11 @@ func TestInboxSignalDroppedMeanwhile(t *testing.T) {
 		t.Fatal("told after the switch went off")
 	}
 	turnInboxSignalsOn(t, s)
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewNeedsUser; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewNeedsUser; return true }); err != nil {
 		t.Fatal(err)
 	}
 	e, ok := s.digestEntry(ctx, g, "")
-	if !ok || e.Kind != sigNeedsUserExternalInfo || e.ExternalInfo == nil {
+	if !ok || e.Kind != supervisequeue.SigNeedsUserExternalInfo || e.ExternalInfo == nil {
 		t.Fatalf("expected non-destructive needs_user_external_info entry while waiting for owner, got %+v ok=%v", e, ok)
 	}
 	// Recheck visibility while building the prompt: a read failure retains the signal; hiding drops it (#43790).
@@ -184,11 +185,11 @@ func TestInboxSignalDroppedMeanwhile(t *testing.T) {
 		t.Fatal("hidden content entered the prompt")
 	}
 	// The needs-user external-info wake rechecks the same item: a read error is returned; hiding stops it.
-	fresh, ok := s.todoNow(todo.ID)
+	fresh, ok := s.book().Now(todo.ID)
 	if !ok {
 		t.Fatal("task gone")
 	}
-	g2 := superviseSignal{Kind: sigNeedsUserExternalInfo,
+	g2 := supervisequeue.Signal{Kind: supervisequeue.SigNeedsUserExternalInfo,
 		Key:   "inbox:" + it.ID + "@12@round:" + s.needsUserRoundKey(fresh),
 		Inbox: &prompts.SuperviseInbox{Item: it.ID}}
 	in.configErr = errors.New("synthetic config outage")
@@ -384,7 +385,7 @@ func TestInboxSignalConfigErrorRetries(t *testing.T) {
 					} else {
 						h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() })
 					}
-					s.inboxToAgent(ctx, superviseSignal{Todo: todo.ID, Kind: sigInbox, Key: "denied-agent",
+					s.inboxToAgent(ctx, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigInbox, Key: "denied-agent",
 						Inbox: &prompts.SuperviseInbox{Item: it.ID, Preview: "SECRET-AGENT-COMMENT"}})
 					assertInboxSilent(t, s, f, todo.ID, fmt.Sprintf("denied Agent delivery persistent=%v", persistent))
 				}

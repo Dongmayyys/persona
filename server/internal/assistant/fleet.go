@@ -3,10 +3,11 @@ package assistant
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/task/quiet"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/quiet"
 
 	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
 	"github.com/nwverse/persona/server/internal/assistant/agentprefs"
@@ -213,7 +214,7 @@ func (g guardedStore) UpdateInteractionDeadline(ctx context.Context, id string, 
 	return st.UpdateInteractionDeadline(ctx, id, created, expires)
 }
 
-func (s *Service) updateInteractionDeadline(ctx context.Context, id string, created, expires time.Time) error {
+func (s *Service) UpdateInteractionDeadline(ctx context.Context, id string, created, expires time.Time) error {
 	st := s.fleetStore()
 	if st == nil {
 		return nil // no interaction table: the in-memory card is the only card
@@ -363,7 +364,7 @@ func (s *Service) fleetStart(ctx context.Context) {
 	}
 	once := context.WithoutCancel(ctx)
 	s.fleet.started.Do(func() {
-		s.restoreInteractions(once)
+		s.RestoreInteractions(once)
 		loops, stop := context.WithCancel(ctx)
 		context.AfterFunc(s.runCtx(), stop)
 		s.fleet.loops.Go(func() { s.expireLoop(loops) })
@@ -385,7 +386,7 @@ func (s *Service) supersededCutoffs(opts ...inventoryOption) map[[2]string]time.
 			return opt.round.m
 		}
 	}
-	return s.todos.supersededCutoffs(time.Now())
+	return s.book().SupersededCutoffs(time.Now())
 }
 
 func (s *Service) supervisedWorkerLauncherFailure(ctx context.Context, sess proto.Session) bool {
