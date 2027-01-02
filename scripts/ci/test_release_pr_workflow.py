@@ -997,7 +997,7 @@ else:
             self.assertIsNotNone(found, f"missing host command {command}")
             (directory / command).symlink_to(found)
 
-    def test_cli_web_trusts_only_dispatch_or_main_history_for_signing(self):
+    def test_cli_web_trusts_dispatch_main_and_exact_main_backports_for_signing(self):
         steps = yaml.load(CLI_WEB_RELEASE.read_text(), Loader=yaml.BaseLoader)["jobs"]["cli-web-build"]["steps"]
         gate = next(step for step in steps if step.get("name") == "Restrict signed builds to trusted source")
         checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
@@ -1015,18 +1015,48 @@ else:
                 return subprocess.check_output(["git", *args], cwd=tmp, env=env, text=True).strip()
 
             git("init", "-q")
-            for message in ("base", "main"):
-                git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", message)
-            main, base = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.com")
+
+            def commit(message, **files):
+                for name, content in files.items():
+                    (Path(tmp) / name).write_text(content)
+                    git("add", name)
+                git("commit", "--allow-empty", "-qm", message)
+                return git("rev-parse", "HEAD")
+
+            base = commit("base", code="old\n" + "context\n" * 10 + "old\n")
+            dispatch = commit("main", code="main\n" + "context\n" * 10 + "old\n")
+            first = commit("first fix", other="fixed\n")
+            main = commit("second fix", code="main\n" + "context\n" * 10 + "fixed\n")
             git("checkout", "-q", "--detach", base)
-            git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", "side")
-            side = git("rev-parse", "HEAD")
+            side = commit("side")
+            git("checkout", "-q", "--detach", base)
+            git("cherry-pick", first)
+            one = git("rev-parse", "HEAD")
+            git("cherry-pick", "-x", main)
+            two = git("rev-parse", "HEAD")
+            git("checkout", "-q", "--detach", one)
+            forged = commit(f"second fix\n\n(cherry picked from commit {main})",
+                            code="old\n" + "context\n" * 10 + " fixed\n")
+            repaired = commit("second fix", code="old\n" + "context\n" * 10 + "fixed\n")
+            self.assertEqual(git("rev-parse", repaired + "^{tree}"), git("rev-parse", two + "^{tree}"))
+            git("checkout", "-q", "--detach", one)
+            git("merge", "-q", "--no-ff", "-s", "ours", side, "-m", "merge")
+            merged = git("rev-parse", "HEAD")
             release = Path(tmp) / "scripts/release"
             release.mkdir(parents=True)
             for case, head, dispatch, certificate, allowed in (
                 ("exact dispatch outside main", side, side, "true", True),
                 ("ancestor of main", base, main, "true", True),
                 ("divergent source", side, main, "true", False),
+                ("one clean backport", one, main, "true", True),
+                ("two backports with different file context", two, main, "true", True),
+                ("forged provenance and extra whitespace", forged, main, "true", False),
+                ("unreviewed intermediate with clean final tree", repaired, main, "true", False),
+                ("merge into a clean backport", merged, main, "true", False),
+                ("not on main at dispatch", one, dispatch, "true", False),
+                ("off-main dispatch", one, side, "true", False),
                 ("unsigned build", side, main, "false", True),
                 ("missing origin/main", base, main, "true", False),
                 ("old packaging", base, main, "true", False),
